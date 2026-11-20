@@ -4,7 +4,7 @@
 
 ```bash
 cd <repo>
-node tools/probe/probe.ts --adb "<dsh>/.tools/platform-tools/adb.exe"
+node tools/probe/probe.ts --adb "C:/path/to/adb.exe"
 # 指定设备 / 指定输出目录：
 node tools/probe/probe.ts --adb <adb> --serial <serial> --out data/probe
 ```
