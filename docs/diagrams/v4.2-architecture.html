@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1720px; height: 900px; background: #f5f6f8;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    color: #1f2329; padding: 34px 44px;
+  }
+  h1 { font-size: 32px; letter-spacing: .5px; }
+  h1 small { font-size: 15px; font-weight: 400; color: #6b7280; margin-left: 12px; letter-spacing: 0; }
+  .sub { margin-top: 8px; font-size: 14.5px; color: #4b5563; }
+  .sub b { color: #b45309; }
+
+  .legend { margin-top: 12px; display: flex; gap: 20px; justify-content: flex-end; font-size: 13.5px; color: #4b5563; }
+  .dot { width: 11px; height: 11px; border-radius: 3px; display: inline-block; margin-right: 6px; }
+  .new { background: #ea580c; } .old { background: #2563eb; } .keep { background: #9ca3af; }
+
+  .cols { display: flex; gap: 22px; margin-top: 20px; }
+  .col { flex: 1; background: #fff; border: 1px solid #dfe3e8; border-radius: 14px; padding: 14px 16px 16px; }
+  .col h2 { font-size: 17px; margin-bottom: 10px; }
+  .col h2 span { font-size: 12.5px; font-weight: 400; color: #6b7280; margin-left: 6px; }
+  .box { border: 1.4px solid #cfd8e0; border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; position: relative; }
+  .box .t { font-size: 15px; font-weight: 700; }
+  .box .d { margin-top: 5px; font-size: 12.8px; color: #4b5563; line-height: 1.6; }
+  .box .f { margin-top: 5px; font-family: Consolas, monospace; font-size: 11.5px; color: #6b7280; }
+  .box.n { border-color: #fdba74; background: #fff7ed; box-shadow: 0 0 0 3px #ffedd5 inset; }
+  .box.o { border-color: #bfdbfe; background: #eff6ff; }
+  .box.k { border-style: dashed; background: #f9fafb; }
+  .tag { position: absolute; top: -9px; right: 10px; font-size: 11px; font-weight: 700; color: #fff; padding: 2px 8px; border-radius: 20px; }
+  .tag.n { background: #ea580c; } .tag.o { background: #2563eb; } .tag.k { background: #9ca3af; }
+  .arrow { text-align: center; color: #94a3b8; font-size: 20px; margin: -2px 0 6px; }
+
+  pre { background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 9px 10px; font-size: 11.5px; line-height: 1.55; overflow: hidden; }
+  pre .k { color: #93c5fd; } pre .s { color: #fca5a5; } pre .c { color: #94a3b8; }
+
+  table { width: 100%; border-collapse: collapse; margin-top: 18px; background: #fff; border: 1px solid #dfe3e8; border-radius: 12px; overflow: hidden; }
+  th, td { text-align: left; padding: 9px 14px; font-size: 13.5px; border-bottom: 1px solid #edf0f3; }
+  th { background: #1f2329; color: #fff; font-size: 13px; }
+  td.k { color: #6b7280; font-weight: 700; width: 180px; }
+  tr:last-child td { border-bottom: none; }
+  .hl { color: #c2410c; font-weight: 700; }
+</style>
+</head>
+<body>
+  <h1>mimicd 4.2 · 回合架构<small>Planner 出计划，引擎按计划执行</small></h1>
+  <div class="sub">4.1 的链路还是「引擎决定回不回 → 模型写一句」；<b>4.2 把“这一回合怎么回”交给 Planner</b>：先出计划（说不说、接哪句、分几点、要不要过会儿补），引擎照计划发。</div>
+  <div class="legend">
+    <span><i class="dot new"></i>4.2 新增</span>
+    <span><i class="dot old"></i>4.1 已有</span>
+    <span><i class="dot keep"></i>不动</span>
+  </div>
+
+  <div class="cols">
+    <!-- ① 输入 -->
+    <div class="col">
+      <h2>① 看清局面<span>输入层</span></h2>
+      <div class="box o"><span class="tag o">已有</span>
+        <div class="t">感知</div>
+        <div class="d">PC 微信本地库只读（主）／截图 OCR（兜底）</div>
+        <div class="f">src/pc · src/perception</div>
+      </div>
+      <div class="box o"><span class="tag o">已有</span>
+        <div class="t">世界模型</div>
+        <div class="d">去重、冷却、未读、回复记录</div>
+        <div class="f">src/world/state.ts</div>
+      </div>
+      <div class="box n"><span class="tag n">新</span>
+        <div class="t">会话状态 ConversationState</div>
+        <div class="d">当前话题 · 我的立场 · 谁还没答 · 我上次说什么 · 我想说还没说</div>
+        <div class="f">data/state/chats/&lt;hash&gt;.json</div>
+      </div>
+      <div class="box o"><span class="tag o">已有</span>
+        <div class="t">记忆</div>
+        <div class="d">带原话的事实（quote 校验）· 话题摘要（比喻背后的意思）· 承诺</div>
+        <div class="f">src/memory · data/memory</div>
+      </div>
+    </div>
+
+    <!-- ② 决策 -->
+    <div class="col">
+      <h2>② 决定这一回合<span>Planner</span></h2>
+      <div class="box o"><span class="tag o">已有</span>
+        <div class="t">注意力 + 防抖</div>
+        <div class="d">该不该看、什么时候看（1/16 预算、同人/换人/上限）</div>
+        <div class="f">src/policy/attention.ts · debounce.ts</div>
+      </div>
+      <div class="arrow">↓</div>
+      <div class="box n"><span class="tag n">新</span>
+        <div class="t">Planner（一次模型调用）</div>
+        <div class="d">输入：局面 + 会话状态 + 记忆 + 人格<br>
+          输出：计划，不是正文。可以接更早那句、接着自己上一条说、也可以不说。</div>
+        <div class="f">plugin/lib/planner.js · engine /plan</div>
+      </div>
+      <pre><span class="c">// 计划（示例）</span>
+{
+  <span class="k">"speak"</span>: true,
+  <span class="k">"reply_to"</span>: <span class="s">"11:06 我那条「我这鱼也算有眼睛了」"</span>,
+  <span class="k">"points"</span>: [<span class="s">"接住这个梗"</span>, <span class="s">"补一句自己的看法"</span>],
+  <span class="k">"followup_after_ms"</span>: 45000,
+  <span class="k">"skip_reason"</span>: null
+}</pre>
+      <div class="box k"><span class="tag k">规则</span>
+        <div class="d">没话说就 <b>speak:false</b>；不能每批都接；允许“过会儿补一句”，不要求一次说完。</div>
+      </div>
+    </div>
+
+    <!-- ③ 执行与写回 -->
+    <div class="col">
+      <h2>③ 按计划执行<span>节奏 / 写回</span></h2>
+      <div class="box n"><span class="tag n">新</span>
+        <div class="t">计划执行器</div>
+        <div class="d">1–3 条；条间 1.5–3.5s；<b>延迟续话</b> 30–120s（同一个会话，不重复唤醒）</div>
+        <div class="f">src/daemon/plan-runner.ts</div>
+      </div>
+      <div class="box k"><span class="tag k">不动</span>
+        <div class="t">真机发送</div>
+        <div class="d">进会话 / 逐字输入 / 校验（手机侧唯一出口）</div>
+        <div class="f">actuator · humanizer · injector</div>
+      </div>
+      <div class="box n"><span class="tag n">新</span>
+        <div class="t">写回</div>
+        <div class="d">更新 ConversationState（这段聊到哪、我说到哪）<br>记忆抽取：事实必须带原话；话题写一句摘要</div>
+        <div class="f">src/state · src/memory</div>
+      </div>
+      <div class="box n"><span class="tag n">新</span>
+        <div class="t">指标（验收）</div>
+        <div class="d">回复率 · 自重复率 · 指代前文比例 · 主动条数 · 断片率</div>
+        <div class="f">tools/metrics.mjs</div>
+      </div>
+    </div>
+  </div>
+
+  <table>
+    <thead><tr><th style="width:170px">维度</th><th>3.0 / 4.1</th><th>4.2</th></tr></thead>
+    <tbody>
+      <tr><td class="k">谁决定这一回合</td><td>引擎 policy 决定回不回，模型只写一句</td><td class="hl">Planner（模型）出计划：说不说 / 接哪句 / 几条 / 延迟</td></tr>
+      <tr><td class="k">一次输出</td><td>一句话（偶尔换行拆两条）</td><td class="hl">计划 + 1–3 条；条间有间隔，像人在敲</td></tr>
+      <tr><td class="k">自己的上下文</td><td>「你最后说的是…」一句</td><td class="hl">ConversationState：当前话题 / 立场 / 我上次说什么 / 想说什么</td></tr>
+      <tr><td class="k">续话与主动</td><td>无；主动靠掷骰子或机会待办</td><td class="hl">计划内延迟续话；Planner 自己安排下一次开口</td></tr>
+    </tbody>
+  </table>
+</body>
+</html>

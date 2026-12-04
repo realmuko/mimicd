@@ -71,8 +71,9 @@ test("交接回复成功 → 回写 repliedTo / replies / 冷却 / 自己说过�
     assert.equal(chat.lastFrom, "me");
     assert.equal((chat.ownReplies ?? []).at(-1).text, "在的");
     assert.equal(queue.list().length, 0);
-    // 回过的那条要从欠账里删掉，否则下一拍又被捞出来问一遍；没看过的一条留着
-    assert.deepEqual(world.peekUnsent("张三").map((m) => m.text), ["没给模型看过的另一句"]);
+    // 回完整批欠账清空（2026-12-04）：只删「看过的那条」会把没进批的旧账留到下一拍，
+    // 同一批旧消息被反复叫醒、反复回，用户看到的就是「突然开始乱回话」。
+    assert.deepEqual(world.peekUnsent("张三").map((m) => m.text), []);
   } finally {
     await d.close();
   }

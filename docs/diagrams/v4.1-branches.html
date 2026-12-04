@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1720px; height: 880px;
+    background: #f5f6f8;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    color: #1f2329;
+    padding: 36px 44px;
+  }
+  h1 { font-size: 34px; letter-spacing: .5px; }
+  h1 small { font-size: 17px; font-weight: 400; color: #6b7280; margin-left: 14px; letter-spacing: 0; }
+  .sub { margin-top: 8px; font-size: 15px; color: #6b7280; }
+  .sub b { color: #b91c1c; }
+
+  .legend { margin-top: 12px; display: flex; gap: 18px; align-items: center; justify-content: flex-end; font-size: 14px; color: #4b5563; }
+  .chip { display: inline-flex; align-items: center; gap: 7px; }
+  .dot { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+  .c-v3 { background: #5b7c99; } .c-v4 { background: #0f766e; }
+  .c-both { background: #ea580c; } .c-v4only { background: #2563eb; }
+  .c-off { background: #9ca3af; } .c-excl { background: #b91c1c; }
+
+  .row { display: flex; gap: 26px; }
+  .channels { margin-top: 22px; }
+  .chan {
+    flex: 1; background: #fff; border: 1.5px solid #d7dce3; border-radius: 12px;
+    padding: 14px 18px; position: relative;
+  }
+  .chan .t { font-size: 18px; font-weight: 700; }
+  .chan .d { margin-top: 6px; font-size: 13.5px; color: #6b7280; line-height: 1.55; }
+  .chan.excl { border-style: dashed; border-color: #b91c1c; background: #fef2f2; }
+  .chan.excl .t { color: #b91c1c; }
+  .tag {
+    position: absolute; top: -11px; right: 14px; font-size: 12px; font-weight: 700;
+    color: #fff; padding: 2px 8px; border-radius: 20px; letter-spacing: .4px;
+  }
+  .tag.both { background: #ea580c; } .tag.v4 { background: #2563eb; }
+  .tag.off { background: #9ca3af; } .tag.excl { background: #b91c1c; }
+
+  .lanes { margin-top: 28px; }
+  .lane {
+    flex: 1; border-radius: 14px; padding: 16px 18px 18px;
+    border: 1.5px solid;
+  }
+  .lane.v3 { border-color: #a9bccd; background: #f2f6fa; }
+  .lane.v4 { border-color: #7fc4bb; background: #eef8f5; }
+  .lane .h { display: flex; align-items: baseline; gap: 12px; }
+  .lane .h .name { font-size: 20px; font-weight: 800; }
+  .lane.v3 .h .name { color: #3f5f7d; } .lane.v4 .h .name { color: #0b5f57; }
+  .lane .h .branch { font-size: 12.5px; font-family: Consolas, monospace; color: #6b7280; }
+  .steps { display: flex; gap: 12px; margin-top: 14px; }
+  .step {
+    flex: 1; background: #fff; border: 1px solid #cfd8e0; border-radius: 10px;
+    padding: 11px 12px; font-size: 14px; line-height: 1.5; min-height: 92px;
+  }
+  .step b { display: block; font-size: 15px; margin-bottom: 4px; }
+  .step.sm { color: #6b7280; }
+  .step.new-v4 { border: 1.6px solid #2563eb; box-shadow: 0 0 0 3px #dbeafe inset; }
+  .arrow { align-self: center; font-size: 22px; color: #94a3b8; }
+
+  .corebar {
+    margin-top: 26px; background: #1f2329; color: #fff; border-radius: 12px;
+    padding: 12px 20px; font-size: 15px; display: flex; align-items: center; gap: 14px;
+  }
+  .corebar .lbl { font-weight: 700; letter-spacing: .5px; }
+  .corebar .pill { background: #374151; border-radius: 999px; padding: 4px 13px; font-size: 13.5px; }
+  .corebar .pill.hot { background: #ea580c; }
+  .corebar .pill.blue { background: #2563eb; }
+  .corebar .sp { flex: 1; }
+
+  .pipeline { margin-top: 14px; display: flex; gap: 12px; }
+  .pbox {
+    flex: 1; background: #fff; border: 1.5px solid #cfd8e0; border-radius: 12px;
+    padding: 13px 14px; position: relative; min-height: 120px;
+  }
+  .pbox .t { font-size: 16.5px; font-weight: 700; }
+  .pbox .f { margin-top: 6px; font-family: Consolas, monospace; font-size: 11.5px; color: #6b7280; }
+  .pbox .d { margin-top: 7px; font-size: 13px; color: #4b5563; line-height: 1.5; }
+  .pbox .tags { position: absolute; right: 10px; top: 10px; display: flex; gap: 6px; }
+  .mini { font-size: 11px; font-weight: 700; color: #fff; padding: 2px 7px; border-radius: 20px; }
+  .mini.both { background: #ea580c; } .mini.v4 { background: #2563eb; } .mini.off { background: #9ca3af; }
+  .pbox.hl-both { border-color: #fdba74; box-shadow: 0 0 0 3px #ffedd5; }
+  .pbox.hl-v4 { border-color: #93c5fd; box-shadow: 0 0 0 3px #dbeafe; }
+  .pbox.keep { background: #f9fafb; border-style: dashed; }
+  .arrowd { align-self: center; font-size: 22px; color: #94a3b8; }
+
+  .note {
+    margin-top: 18px; font-size: 13.5px; color: #4b5563; line-height: 1.7;
+    background: #fff; border: 1px solid #e5e7eb; border-left: 4px solid #ea580c;
+    border-radius: 8px; padding: 12px 16px;
+  }
+  .note b { color: #b45309; }
+  .lay { font-size: 11.5px; color: #6b7280; border: 1px solid #d1d5db; border-radius: 20px; padding: 1px 8px; margin-left: 8px; white-space: nowrap; }
+  .lay2 { margin-top: 4px; font-size: 12px; font-weight: 600; color: #4b5563; letter-spacing: .3px; }
+</style>
+</head>
+<body>
+  <h1>mimicd v4.1 · 交互层增强：分支与改动面<small>V3（OCR）与 V4（PC 读库）共用一条链路，改动要分三档</small></h1>
+  <div class="sub">现状：<b>feat/pc-read 的 V4 代码还在工作区未提交</b>，它和 V3 分支同在 cd2f09b 之上；两支从「世界模型」往后是同一份代码。</div>
+
+  <div class="legend">
+    <span class="chip"><i class="dot c-both"></i>本次改·两支共用</span>
+    <span class="chip"><i class="dot c-v4only"></i>本次新增·仅 V4</span>
+    <span class="chip"><i class="dot c-off"></i>本次不动</span>
+    <span class="chip"><i class="dot c-excl"></i>范围外</span>
+  </div>
+
+  <div class="row channels">
+    <div class="chan">
+      <span class="tag off">不动</span>
+      <div class="t">手机微信（真机）</div>
+      <div class="d">V3 的感知入口：截图 / 稳定帧 / OCR 气泡与昵称<br>两支的发送出口：注入器点击、逐字输入（Humanizer）</div>
+    </div>
+    <div class="chan">
+      <span class="tag off">不动</span>
+      <div class="t">PC 微信本地库（只读）</div>
+      <div class="d">WCDB/SQLCipher 解密镜像 → 会话 / 消息 / 引用 / 时间 / 发送者 / 备注名<br>基础设施（keys / decrypt / cache）本次不改</div>
+    </div>
+    <div class="chan">
+      <span class="tag off">协议不动</span>
+      <div class="t">DSH 会话（mimicd 插件唤醒）</div>
+      <div class="d">引擎挂待办 → 插件每 8s 轮询 → 唤醒会话 → 主模型写一句话 → 回传引擎发送<br>文案与字段消费会改，唤醒/回传协议不动</div>
+    </div>
+    <div class="chan excl">
+      <span class="tag excl">范围外</span>
+      <div class="t">ilink 渠道（dsh-wechat 插件）</div>
+      <div class="d">你我现在对话用的这条通道<br>与 mimicd 插件是两个包：不读、不改、不重启</div>
+    </div>
+  </div>
+
+  <div class="row lanes">
+    <div class="lane v3">
+      <div class="h"><span class="name">V3 · OCR 分支</span><span class="branch">fix/page-detection-watchdog</span><span class="lay">感知层</span></div>
+      <div class="steps">
+        <div class="step"><b>截图 + 稳定帧</b>页面图判所在页；区域稳定才读</div>
+        <div class="arrow">→</div>
+        <div class="step"><b>气泡解析</b>OCR 正文 + 气泡上方昵称 → sender<br><span class="sm">没有真实时间戳、没有引用原文</span></div>
+        <div class="arrow">→</div>
+        <div class="step"><b>world.ingest</b>去重 / 未处理队列 / 冷却</div>
+      </div>
+    </div>
+    <div class="lane v4">
+      <div class="h"><span class="name">V4 · PC 分支</span><span class="branch">feat/pc-read · PC 主链（本机未提交）</span><span class="lay">感知层</span></div>
+      <div class="steps">
+        <div class="step"><b>PC 只读库</b>readChat(30) 增量读；失败整轮退回 V3</div>
+        <div class="arrow">→</div>
+        <div class="step new-v4"><b>情景包（新）</b>时间轴 / 断点 / 引用 / 我上一句 / 谁在等<br><span class="sm">src/context/pack.ts · 已有原型</span></div>
+        <div class="arrow">→</div>
+        <div class="step"><b>world.ingest</b>同一套去重与队列</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="corebar">
+    <span class="lbl">两支在这里汇合</span>
+    <span class="pill">world 世界模型</span>
+    <span class="pill hot">policy 策略（共用）</span>
+    <span class="pill hot">pending 待办（共用）</span>
+    <span class="pill">插件唤醒 → 主模型</span>
+    <span class="pill">真机发送</span>
+    <span class="sp"></span>
+    <span style="font-size:13px;color:#cbd5e1">共用层改动 = V3 与 V4 同时生效</span>
+  </div>
+
+  <div class="pipeline">
+    <div class="pbox hl-both">
+      <div class="tags"><span class="mini both">共用</span></div>
+      <div class="t">① 三档决策 + 衰减</div>
+      <div class="f">src/policy/attention.ts（新）· state.ts</div><div class="lay2">策略层</div>
+      <div class="d">must / may / skip；talkBudget 每看一次 −1/16。取代「每拍都问主模型」。</div>
+    </div>
+    <div class="arrowd">→</div>
+    <div class="pbox hl-both">
+      <div class="tags"><span class="mini both">共用</span></div>
+      <div class="t">② 防抖四档</div>
+      <div class="f">src/policy/policy.ts</div><div class="lay2">节奏层（合并窗口）</div>
+      <div class="d">群聊：同人 2.5s / 换人 1s / @ 2s / 整批 10s。替掉固定 6s 窗口。</div>
+    </div>
+    <div class="arrowd">→</div>
+    <div class="pbox hl-both">
+      <div class="tags"><span class="mini both">共用</span></div>
+      <div class="t">③ 待办带可选上下文</div>
+      <div class="f">src/daemon/pending.ts · server.ts</div><div class="lay2">编排层（挂待办）</div>
+      <div class="d">item.context 可选：有就渲染新情景包，没有就走现在的 12 条。V3 逐字不变。</div>
+    </div>
+    <div class="arrowd">→</div>
+    <div class="pbox hl-both">
+      <div class="tags"><span class="mini both">共用</span></div>
+      <div class="t">④ 人格三段 + 注入顺序</div>
+      <div class="f">plugin/lib/bridge.js（只改文本）</div><div class="lay2">意图输入（prompt）</div>
+      <div class="d">身份 / 行为准则 / 说话习惯；记忆贴最近对话之前，别放最顶。</div>
+    </div>
+    <div class="arrowd">→</div>
+    <div class="pbox hl-both">
+      <div class="tags"><span class="mini both">共用</span></div>
+      <div class="t">⑤ 形态与写回</div>
+      <div class="f">发送链 + src/memory/*（新）</div><div class="lay2">编排层 + 记忆</div>
+      <div class="d">最多 3 条 / 1.5–3.5s 间隔 / 复读闸；发送后异步抽事实与话题线。</div>
+    </div>
+    <div class="arrowd">→</div>
+    <div class="pbox keep">
+      <div class="tags"><span class="mini off">不动</span></div>
+      <div class="t">真机发送链</div>
+      <div class="f">actuator · humanizer · injector</div><div class="lay2">执行层（不动）</div>
+      <div class="d">进会话 / 逐字输入 / 校验；这次一行不改。</div>
+    </div>
+  </div>
+
+  <div class="note">
+    <b>先分清两件事：</b>V3/V4 是同一仓库的两条分支，不是两个产品——V4 分支里仍保留 OCR 路径（<span style="font-family:Consolas">pc.mode=auto</span> 时失败退回），V3 分支没有 PC 代码；
+    「共用」是按<b>文件</b>算的，谁改了 policy/pending/plugin，两支合入后都会受影响。<br>
+    <b>为什么这么切：</b>两支从 world 之后是同一份代码——策略、待办、唤醒 prompt、发送都共用。
+    所以「要不要回」「什么时候回」「prompt 长什么样」的改动<b>必然同时影响 V3 和 V4</b>，只能加可选字段、配开关、并用回归快照钉住 V3 的旧行为（开工前先把 feat/pc-read 工作区提交，否则切分支会把 V4 改动带走）；
+    只有情景包、人物档案、检索这些依赖 PC 时间戳/引用/名册的，才真正只属于 V4。
+  </div>
+</body>
+</html>

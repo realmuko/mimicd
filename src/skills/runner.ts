@@ -66,9 +66,27 @@ export class SkillRunner {
    * 一晚上反复发同一张（2026-11-19 22 点爬山群就是这个现象）。
    */
   readonly #panelMiss = new Map<string, number>();
+  /**
+   * 这张贴纸上次在第几屏找到过 → 下次直接滑过去只扫那一屏。
+   *
+   * 为什么要它（2026-11-23）：收藏 138 张、一屏只认得出 4 个左右，线性扫要 17 屏才够；
+   * 引擎只扫 10 屏，目标常常在下面没扫到，于是每轮都是「found:false → 退回池子」，
+   * 一次发图要 53 秒。有了屏号，常见目标一次滑到底就命中，既快又能真的轮换。
+   * 新收藏会插到最前面、把所有格子往后挤，所以这里只当「提示」用：提示那屏没命中，
+   * 就回顶部走线性扫描，不硬信。
+   */
+  readonly #panelScreenOf = new Map<string, number>();
 
   constructor(deps: RunnerDeps) {
     this.#deps = deps;
+  }
+
+  /** 把这一屏认出来的每一张都记进「第几屏」地图，以后挑中谁都能直接跳过去。 */
+  #rememberScreens(cells: readonly { entry?: { id: string } }[], screen: number): void {
+    for (const c of cells) {
+      if (c.entry?.id) this.#panelScreenOf.set(c.entry.id, screen);
+    }
+    if (this.#panelScreenOf.size > 500) this.#panelScreenOf.clear();
   }
 
   async run(skill: Skill, params: Record<string, unknown> = {}): Promise<RunResult> {
@@ -214,6 +232,36 @@ export class SkillRunner {
           { src: "skills.runner" },
         );
         return { cleared: true, had: current.length };
+      }
+
+      case "act.send_texts": {
+        // 连发几条短句：真人打字就是这样——话长就拆成两条发出去。
+        // 每条的输入/发送复用现有步骤（clear_input → type → 校验 → send），
+        // 之间随机停 0.7~1.3 秒，看起来像真人在一条一条敲。
+        const raw = args["texts"];
+        const texts = (Array.isArray(raw) ? raw : String(raw ?? "").split("\n"))
+          .map((t) => String(t ?? "").trim())
+          .filter(Boolean)
+          .slice(0, 4);
+        if (texts.length === 0) throw new SkillRunError("act.send_texts 少了 texts");
+        const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        const sent: string[] = [];
+        for (const text of texts) {
+          const output: Record<string, unknown> = {};
+          await this.#step({ op: "act.clear_input" }, output);
+          await this.#step({ op: "act.tap", target: { page: "chat", element: "input_box" } }, output);
+          await this.#step({ op: "wait.stable", args: { frames: 2, timeoutMs: 9000 } }, output);
+          await this.#step({ op: "act.type", args: { text } }, output);
+          await this.#step({ op: "check", args: { kind: "input_contains", value: text } }, output);
+          await this.#step({ op: "act.send_current_text", args: { text } }, output);
+          sent.push(text);
+          // 段间停顿按「打字时间」算，不是固定值：
+          // 真人手机打字大概 5~8 字/秒，再抖一点。所以 4 个字停 ~1 秒、15 个字停 ~2.5 秒。
+          // 固定 0.7~1.3 秒会让每条都一个节奏 —— 那本身就像机器。
+          const typing = 450 + text.length * 75 + Math.round(Math.random() * 350);
+          await sleep(Math.min(3200, typing));
+        }
+        return { sent: sent.length, texts: sent };
       }
 
       case "act.send_current_text": {
@@ -480,7 +528,12 @@ export class SkillRunner {
           const feat = stickerFeatures(piece);
           const h = cosine(feat.hist, target.hist);
           if (h >= 0.96) return true;
-          return h >= 0.93 && hamming(feat.dhash, target.dhash) <= 44;
+          if (h >= 0.93 && hamming(feat.dhash, target.dhash) <= 44) return true;
+          // 还没在面板里校验过的（收到的表情）：放宽一档，命中后会把特征换成面板版
+          if (target.source === "received" && !target.panelVerified) {
+            return h >= 0.89 && hamming(feat.dhash, target.dhash) <= 56;
+          }
+          return false;
         };
         const scanNow = async (): Promise<{ cells: Cand[]; bmp: Bitmap }> => {
           const bmp = decode((await this.#deps.device.adb.screencap()).png);
@@ -511,8 +564,13 @@ export class SkillRunner {
         // 现在反过来：**先按情绪从整个库里挑目标**（最久没发过的那张），再一屏一屏往下滑
         // 把它找出来；找不到才退回「当前屏里最久没发过的那张」。
         const AVOID_MS = 20 * 60 * 1000;
+        // 「退回池子里挑」时用的窗口要长得多：20 分钟太短，聊天节奏一慢（40~90 分钟一张）
+        // 就完全不起作用，同一张会被反复选中（2026-11-23 笔记本实测：41 小时同一张发了 20 次）。
+        const FALLBACK_AVOID_MS = 3 * 60 * 60 * 1000;
         const MISS_TTL_MS = 30 * 60 * 1000;
-        const MAX_SCREENS = 6;
+        // 面板一屏才 7~8 格（grid.scan.maxRows = 2），收藏 138 张 ≈ 17 屏。
+        // 6 屏只够覆盖三分之一，目标经常在下面没扫到 —— 2026-11-23 实测 79 次挑图 79 次落空。
+        const MAX_SCREENS = 10;
         type Located = Cand & { entry: Entry; screen: number };
         const pool: Located[] = [];
         let screens = 0;
@@ -549,17 +607,73 @@ export class SkillRunner {
           const knownAt = new Set(shot.cells.map((c) => c.cell.index));
           for (const cell of findStickerCells(shot.bmp, scan)) {
             if (knownAt.has(cell.index)) continue;
-            if (isThatSticker(crop(shot.bmp, cell.rect), target)) return { cell, entry: target };
+            const piece = crop(shot.bmp, cell.rect);
+            if (isThatSticker(piece, target)) {
+              // 认出来了：把这条的特征换成面板里的版本，下次就能稳定找到它
+              const feat = stickerFeatures(piece);
+              this.#deps.stickers!.reanchor(target.id, feat.hist, feat.dhash);
+              this.#deps.stickers!.save();
+              return { cell, entry: target };
+            }
           }
           return undefined;
         };
 
-        for (let s = 0; s < MAX_SCREENS; s++) {
+        // 屏号提示：上次在这一屏找到过这张，就先直接滑过去只扫这一屏。
+        // 命中就省掉中间十几屏的「截图 + 认图」（那是 53 秒里的大头）。
+        if (wanted) {
+          const hint = this.#panelScreenOf.get(wanted.id);
+          if (typeof hint === "number" && hint > 0 && hint <= 20) {
+            for (let i = 0; i < hint; i++) await swipePanel("down");
+            const shot = await scanNow();
+            screens++;
+            screenIdx = hint;
+            addAll(shot.cells, hint);
+            lastScreen = shot.cells;
+            const hit = huntTarget(shot, wanted);
+            if (hit) {
+              chosen = hit;
+              found = true;
+              this.#deps.eventLog?.append(
+                "note",
+                { stage: "sticker-screen-hint", id: wanted.id, screen: hint, hit: true },
+                { src: "skills.runner" },
+              );
+            } else {
+              // 提示过期了（新收藏把格子挤下去了）：回顶部，走常规线性扫描
+              this.#deps.eventLog?.append(
+                "note",
+                { stage: "sticker-screen-hint", id: wanted.id, screen: hint, hit: false },
+                { src: "skills.runner" },
+              );
+              for (let i = 0; i < 4; i++) await swipePanel("top");
+            }
+          }
+        }
+
+        // 线性扫描的起点。平时是 0（从顶部开始）；没有屏号提示时，偶尔故意往下滑一截再扫。
+        //
+        // 为什么（2026-11-23）：收藏 138 张 ≈ 17 屏，而每次只扫 11 屏，永远只看到顶部那 40 张
+        // ——「轮换」再聪明也轮不到下面去。与其把每轮都拖到 17 屏（发图 80 秒），
+        // 不如每几轮换一段区域扫：单轮耗时不变，几轮下来整库都被摸过一遍。
+        let base = 0;
+        if (wanted && !this.#panelScreenOf.has(wanted.id) && Math.random() < 0.4) {
+          base = 1 + Math.floor(Math.random() * 7);
+          for (let i = 0; i < base; i++) await swipePanel("down");
+          this.#deps.eventLog?.append(
+            "note",
+            { stage: "sticker-scan-window", base },
+            { src: "skills.runner" },
+          );
+        }
+
+        for (let s = 0; s < MAX_SCREENS && !chosen; s++) {
           if (s > 0) await swipePanel("down");
           let shot = await scanNow();
           screens++;
-          screenIdx = s;
-          addAll(shot.cells, s);
+          const abs = base + s;
+          screenIdx = abs;
+          addAll(shot.cells, abs);
           lastScreen = shot.cells;
           if (s === 0 && shot.cells.length === 0) {
             // 面板可能停在别的 tab（表情 / 搜索）——切到收藏再扫这一屏。
@@ -570,7 +684,7 @@ export class SkillRunner {
             await sleep(500);
             shot = await scanNow();
             screens++;
-            addAll(shot.cells, s);
+            addAll(shot.cells, abs);
             lastScreen = shot.cells;
           }
           if (wanted) {
@@ -578,6 +692,12 @@ export class SkillRunner {
             if (hit) {
               chosen = hit;
               found = true;
+              // 记住它在第几屏：下次直接滑过去，不用从头扫。
+              // 这一屏认出来的**每一张**都记（不只目标）——扫到过的区域就变成了地图，
+              // 以后挑中谁都能跳过去，几轮下来整库都有坐标。
+              this.#rememberScreens(shot.cells, abs);
+              this.#panelScreenOf.set(wanted.id, abs);
+              if (this.#panelScreenOf.size > 500) this.#panelScreenOf.clear();
               break;
             }
           }
@@ -589,12 +709,19 @@ export class SkillRunner {
         // （整池通常有 20~30 条，最后一屏只有两三条，只挑最后一屏等于天天发同那张）。
         // 挑中的如果在前几屏，就滑回那一屏再扫一次确认坐标 —— 滑走的格子坐标不能直接点。
         if (!chosen) {
-          const recent = lib.recentlySent(AVOID_MS);
-          const distinct = pool.filter((c) => !recent.some((r) => lib.isSamePicture(r, c.entry)));
-          const usable = distinct.length > 0 ? distinct : pool;
-          const picked = pickSticker(usable, mood, { now: Date.now(), avoidRecentMs: AVOID_MS });
+          // 优先排除「3 小时内发过的同一张」；池子里实在没有干净的，再退到 20 分钟窗口，
+          // 最后才整池随便挑。分档退，才不会因为一张都挑不出而卡住不发。
+          const notFresh = (list: Located[], windowMs: number): Located[] => {
+            const recent = lib.recentlySent(windowMs);
+            return list.filter((c) => !recent.some((r) => lib.isSamePicture(r, c.entry)));
+          };
+          const longClean = notFresh(pool, FALLBACK_AVOID_MS);
+          const midClean = notFresh(pool, AVOID_MS);
+          const usable = longClean.length > 0 ? longClean : midClean.length > 0 ? midClean : pool;
+          const picked = pickSticker(usable, mood, { now: Date.now(), avoidRecentMs: FALLBACK_AVOID_MS });
           const cand = picked.chosen as Located | undefined;
           if (cand) {
+            this.#panelScreenOf.set(cand.entry.id, cand.screen);
             if (cand.screen === screenIdx) {
               chosen = { cell: cand.cell, entry: cand.entry };
             } else {
@@ -606,11 +733,23 @@ export class SkillRunner {
               if (hit) {
                 chosen = hit;
                 screenIdx = cand.screen;
+                // 这一轮是在第几屏认出来的，记住
+                this.#panelScreenOf.set(cand.entry.id, cand.screen);
               }
             }
           }
           if (!chosen) {
-            // 连滑回去都没认出来：至少把当前屏能点的给它，别整条技能失败
+            // 目标没认出来时**不拿当前屏的旧图凑数**（2026-12-02 用户：每次都翻到旧的表情包）。
+            // 有目标就认失败、这次不发表情（正文已经发出去了）；只有没指定目标（按情绪随便来）
+            // 才退到当前屏。
+            if (wanted) {
+              this.#deps.eventLog?.append(
+                "note",
+                { stage: "sticker-pick-miss", mood: mood ?? null, wanted: wanted.id },
+                { src: "skills.runner" },
+              );
+              throw new SkillRunError("面板里没认出目标表情，这次不拿旧的凑数");
+            }
             const here = lastScreen.filter((c): c is Cand & { entry: Entry } => Boolean(c.entry));
             const p2 = pickSticker(here, mood, { now: Date.now(), avoidRecentMs: AVOID_MS });
             chosen = (p2.chosen as (Cand & { entry: Entry }) | undefined) ?? null;

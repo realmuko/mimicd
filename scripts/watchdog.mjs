@@ -203,10 +203,44 @@ async function restart(reason) {
   }
 }
 
+/**
+ * 顺手看住「系统更新」那个 App。
+ *
+ * 为什么会自己回来（2026-11-23 实测）：11-21 用 pm disable-user 停用过
+ * com.huawei.android.hwouc，夜里就不再弹了；今天又弹了一个 SYSTEM_ALERT 浮窗抢焦点，
+ * 把微信压到后台 —— 引擎整段时间判「前台不是微信」，看着像掉线。华为这套在重启后
+ * 会把系统更新 App 自己恢复成启用状态，所以**停用一次不算完**，得盯着。
+ *
+ * 每 OTA_CHECK_MS 看一眼，发现它又被启用了就再停用一次。只在设备在线时做。
+ */
+const OTA_PKG = "com.huawei.android.hwouc";
+const OTA_CHECK_MS = 30 * 60 * 1000;
+let lastOtaCheckAt = 0;
+
+function ensureOtaDisabled() {
+  if (Date.now() - lastOtaCheckAt < OTA_CHECK_MS) return;
+  lastOtaCheckAt = Date.now();
+  const adb = (args) => execFileSync(ADB, ["-s", SERIAL, ...args], { encoding: "utf8", timeout: 25000, windowsHide: true });
+  try {
+    const disabled = adb(["shell", "pm", "list", "packages", "-d"]);
+    if (disabled.includes(OTA_PKG)) return;
+    // 没被停用 → 说明系统把它恢复了（或者之前那步没生效）
+    adb(["shell", "pm", "disable-user", "--user", "0", OTA_PKG]);
+    log(`[ota] ${OTA_PKG} 又被启用了，已重新停用（系统更新不会再弹）`);
+  } catch (err) {
+    log(`[ota] 检查/停用失败：${err?.message || err}`);
+  }
+}
+
 let fails = 0;
 let lastRestartAt = 0;
 
 async function tick() {
+  try {
+    ensureOtaDisabled();
+  } catch {
+    /* 设备不在就算了，别影响主循环 */
+  }
   const h = await checkHealth();
   if (h.ok) {
     if (fails > 0) log(`恢复健康（之前连续失败 ${fails} 次）`);

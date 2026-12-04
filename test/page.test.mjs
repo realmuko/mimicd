@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { detectPage } from "../src/perception/page.ts";
+import {
+  systemDialogPackage, detectPage } from "../src/perception/page.ts";
 
 // ---------- 造图：只画页面判定关心的那几块像素 ----------
 
@@ -150,4 +151,20 @@ test("正常会话页：底部有输入栏 → chat（即使标题栏箭头在�
   drawChatTitleChevron(bmp);
   drawInputBar(bmp);
   assert.equal(detectPage(bmp, focus).page, "chat");
+});
+
+
+// ---- 系统浮窗抢焦点（2026-11-23 华为软件更新把引擎卡了一小时）----
+
+test("认得出华为软件更新这类抢焦点的系统浮窗", () => {
+  assert.equal(systemDialogPackage("com.huawei.android.hwouc/com.huawei.android.hwouc.ui.MainActivity"), "com.huawei.android.hwouc");
+  assert.equal(systemDialogPackage("com.huawei.android.hwouc"), "com.huawei.android.hwouc");
+  assert.equal(systemDialogPackage("com.android.packageinstaller/com.android.packageinstaller.PackageInstallerActivity"), "com.android.packageinstaller");
+});
+
+test("普通 App、微信自己、空值都不算系统浮窗（别乱杀别人正在用的东西）", () => {
+  assert.equal(systemDialogPackage("com.tencent.mm/com.tencent.mm.ui.LauncherUI"), null);
+  assert.equal(systemDialogPackage("com.netease.cloudmusic/com.netease.cloudmusic.activity.MainActivity"), null);
+  assert.equal(systemDialogPackage(""), null);
+  assert.equal(systemDialogPackage(undefined), null);
 });

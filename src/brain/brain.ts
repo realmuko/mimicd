@@ -15,6 +15,8 @@ export interface BrainMessage {
   text: string;
   /** 群聊里的发送者昵称，用来区分「对方」到底是群里哪个人 */
   sender?: string;
+  /** from="me" 时：true=机器人自己发的；false=账号本人（主人）发的 */
+  self?: boolean;
 }
 
 export interface BrainContext {
@@ -24,6 +26,27 @@ export interface BrainContext {
   kind?: "group" | "dm" | "unknown";
   /** 群聊里没 @ 我，需要自己判断要不要接话 */
   needsJudgment?: boolean;
+  /**
+   * v4.1 情景包（已经渲染成文本）。只有 PC 路径会有：时间轴、断点、引用、
+   * 「我最后说的是什么」都在里面。缺省时主模型走旧的「最近 12 条」渲染。
+   */
+  context?: string;
+  /** v4.1 记忆：跨天的事实与没闭合的话题（已经渲染成短文本，有硬顶） */
+  memory?: string;
+  /** 这条不是"接话"，是引擎攒出来的主动搭话机会（模型自己决定说不说） */
+  proactive?: boolean;
+  /** 4.2 会话状态：这段在聊什么 */
+  topic?: string;
+  /** 4.2 会话状态：我想说但这次没说的 */
+  wantToSay?: string;
+  /** 群里最近常出现的表达/梗（自动取样，注入几条给模型"可以用"） */
+  slang?: string[];
+  /** 这批里有直接点我名：提示词要求至少给一个回合 */
+  directed?: boolean;
+  /** v5：从群里真实素材检索出来的「接话实录 + 画像」 */
+  styleLearn?: string;
+  /** PC 快路径：这个会话在微信缓存里的 hash（md5(会话 id)），用来定位缩略图 */
+  pcHash?: string;
 }
 
 export interface Brain {

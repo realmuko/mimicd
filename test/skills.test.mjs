@@ -13,7 +13,7 @@ function workspaceSkills() {
   return SkillRegistry.loadDir(decodeURIComponent(SKILL_DIR.replace(/^\/([A-Za-z]:)/, "$1")));
 }
 
-test("仓库里的三个微信技能全部通过校验", () => {
+test("仓库里的微信技能全部通过校验", () => {
   const reg = workspaceSkills();
   assert.deepEqual(reg.issues, []);
   assert.deepEqual([...reg.skills.keys()].sort(), [
@@ -26,6 +26,7 @@ test("仓库里的三个微信技能全部通过校验", () => {
     "wechat.send_sticker",
     "wechat.send_sticker_mood",
     "wechat.send_text",
+    "wechat.send_texts",
   ]);
   assert.ok(reg.byIntent("reply_with_sticker").length >= 1, "按情绪发表情与按槽位发表情都挂在 reply_with_sticker 上");
 });

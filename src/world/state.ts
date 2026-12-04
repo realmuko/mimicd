@@ -24,7 +24,8 @@ export interface SeenMessage {
    * （同一条消息在屏幕上挂半小时，不能每半小时就当新的再回一次 —— 旧插件用 seen TTL 续期解决。）
    */
   lastSeenAt?: number;
-  source: "ocr" | "copy";
+  /** 这条消息是从哪读到的：截图 OCR / 剪贴板 / v4.0 的 PC 本地库 */
+  source: "ocr" | "copy" | "pc";
   /** 屏幕上的纵坐标，用来判断先后 */
   y: number;
 }
@@ -58,6 +59,22 @@ export interface ChatState {
   preReplyTexts?: string[];
   /** 自己最近发过的话：绿色气泡被 OCR 读成「对方」时，靠它认出「这是我刚说的」 */
   ownReplies?: Array<{ text: string; at: number }>;
+  /**
+   * 注意力预算（0..1，v4.1）：每"看一眼"扣 1/16，扣完就歇几轮、再慢慢恢复。
+   * 没设置过时按 1 算；只在 policy.attention.enabled 打开时读写。
+   */
+  talkBudget?: number;
+  /** 歇着还剩几轮（v4.1）：>0 时不叫醒，等它归零再恢复预算 */
+  talkRest?: number;
+  /** 上次主动搭话的时间（v4.1）：防连续主动 */
+  proactiveAt?: number;
+  /** 今天主动搭了几次 / 是哪天（v4.1，限频用） */
+  proactiveDay?: string;
+  proactiveCount?: number;
+  /** 4.2 会话状态：这段现在在聊什么（Planner 写回） */
+  topic?: string;
+  /** 4.2 会话状态：我想说但这次没说的（下次接着） */
+  wantToSay?: string;
 }
 
 export interface WorldSnapshot {
@@ -297,6 +314,41 @@ export class World {
    * replyText 是这次发出去的内容（可选）：有的微信把绿色气泡读成「对方」，
    * 记下来就能在 ingest 里认回去（旧插件 ownList 就是干这个的）。
    */
+  /** 看了一次（叫醒主模型）：扣预算。 */
+  spendBudget(name: string, decay = 1 / 16): number {
+    const state = this.chat(name);
+    const cur = state.talkBudget ?? 1;
+    state.talkBudget = Math.max(0, Math.round((cur - decay) * 1000) / 1000);
+    return state.talkBudget;
+  }
+
+  /** 这一轮先歇着：歇完 16 轮再恢复预算。 */
+  restBudget(name: string, rounds = 16, talkValue = 1): number {
+    const state = this.chat(name);
+    const rest = Math.max(0, Math.round(Number(rounds) || 0));
+    if ((state.talkRest ?? 0) > 0) {
+      state.talkRest = (state.talkRest ?? 0) - 1;
+      if (state.talkRest <= 0) {
+        state.talkRest = 0;
+        state.talkBudget = Math.max(0, Math.min(1, talkValue));
+      }
+      return state.talkRest;
+    }
+    if ((state.talkBudget ?? 1) <= 0) {
+      state.talkRest = rest;
+      return state.talkRest;
+    }
+    return 0;
+  }
+
+  /** 兼容旧调用：歇着就调用 restBudget，别直接涨预算。 */
+  recoverBudget(name: string, step = 1 / 16): number {
+    const state = this.chat(name);
+    const cur = state.talkBudget ?? 1;
+    state.talkBudget = Math.min(1, Math.round((cur + step) * 1000) / 1000);
+    return state.talkBudget;
+  }
+
   markReplied(name: string, messageId: string | undefined, now = Date.now(), replyText?: string): void {
     const state = this.chat(name);
     if (messageId) state.repliedTo = messageId;

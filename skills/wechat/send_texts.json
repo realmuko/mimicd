@@ -1,0 +1,48 @@
+{
+  "id": "wechat.send_texts",
+  "version": 1,
+  "title": "在当前会话连发几条短句",
+  "page": "chat",
+  "intent": "reply",
+  "params": {
+    "texts": {
+      "type": "string",
+      "desc": "要依次发出去的几条短句，用换行分隔"
+    }
+  },
+  "pre": [
+    {
+      "kind": "page",
+      "value": "chat",
+      "message": "必须先停在会话页"
+    }
+  ],
+  "steps": [
+    {
+      "op": "act.send_texts",
+      "args": {
+        "texts": "$texts"
+      }
+    },
+    {
+      "op": "wait.stable",
+      "args": {
+        "frames": 2,
+        "timeoutMs": 9000
+      }
+    }
+  ],
+  "post": [
+    {
+      "kind": "page",
+      "value": "chat",
+      "message": "发完不在会话页了"
+    }
+  ],
+  "budget": {
+    "maxSteps": 6,
+    "maxMs": 60000
+  },
+  "idempotency": "unsafe",
+  "dryRun": "supported"
+}

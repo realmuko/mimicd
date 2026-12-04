@@ -20,12 +20,18 @@ import { dayStamp, makeRunId } from "../src/events.ts";
 import { SkillRegistry } from "../src/skills/registry.ts";
 import { SkillRunner } from "../src/skills/runner.ts";
 import { Ocr } from "../src/perception/ocr.ts";
+import { PeopleBook } from "../src/perception/people.ts";
 import { StickerLibrary } from "../src/stickers/library.ts";
 import { StickerLabeler } from "../src/stickers/labeler.ts";
 import { inferMood } from "../src/stickers/mood.ts";
+import { describeSegments, splitReplySegments } from "../src/text/split.ts";
 import { detectPage, decodeFrame, rectOf, type PageGraph } from "../src/perception/page.ts";
+import { findImageBubbles } from "../src/perception/bubbles.ts";
+import { contentBounds, crop, resizeBitmap } from "../src/image/image.ts";
+import { findLocalImage } from "../src/pc/image.ts";
+import { VisionDescriber } from "../src/brain/vision.ts";
 import { cleanName, isNameLine } from "../src/monitor/scan.ts";
-import { enterChat as navigateEnterChat } from "../src/daemon/navigate.ts";
+import { enterChat as navigateEnterChat, scrollToBottom } from "../src/daemon/navigate.ts";
 import { detectChatKind } from "../src/monitor/chat.ts";
 import { World } from "../src/world/state.ts";
 import { AutoChat, DEFAULT_AUTOCHAT, type AutoChatConfig } from "../src/daemon/autochat.ts";
@@ -33,6 +39,8 @@ import { startDaemonServer, type DaemonState } from "../src/daemon/server.ts";
 import { PendingQueue } from "../src/daemon/pending.ts";
 import { HttpBrain, ScriptedBrain, type Brain } from "../src/brain/brain.ts";
 import { inQuietHours, type PolicyConfig } from "../src/policy/policy.ts";
+import type { PcConfig, PcSource } from "../src/pc/types.ts";
+import { createPcSource } from "../src/pc/source.ts";
 
 function arg(name: string, fallback = ""): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -60,10 +68,19 @@ const skillsDir = resolve(arg("skills", "skills/wechat"));
 
 interface FileConfig {
   policy?: Partial<PolicyConfig>;
+  /** v4.0 主感知：PC 本地库（mode auto = 能读就 PC、失败退 OCR；pc = 只用 PC；ocr = v3 老路径） */
+  pc?: Partial<PcConfig>;
   /** 主动搭话（dsh-speak-up 掷骰子决定，引擎这边只负责限额与发送） */
   proactive?: { maxPerHour?: number; maxPerDay?: number; minGapMs?: number; allowGroups?: boolean };
   /** 回复里「带表情」的节制：概率 + 同会话冷却 */
-  reply?: { stickerChance?: number; stickerCooldownMin?: number; stickerFallback?: boolean; skipCooldownMin?: number };
+  reply?: {
+    stickerChance?: number;
+    stickerCooldownMin?: number;
+    stickerFallback?: boolean;
+    skipCooldownMin?: number;
+    /** 一条回复最多拆成几条短句发（默认 3；1 = 不拆） */
+    segmentsMax?: number;
+  };
   autochat?: Partial<AutoChatConfig> & { collectEveryMin?: number };
   brain?:
     | { kind: "scripted"; template?: string }
@@ -71,6 +88,8 @@ interface FileConfig {
     | { kind: "handoff" };
   ocrScript?: string;
   ocrScale?: number;
+  /** 本地视觉模型（看图片用）：Ollama 地址 / 模型名 / 送进去前缩到多宽 */
+  ocr?: { vlUrl?: string; vlModel?: string; vlMaxWidth?: number };
   token?: string;
 }
 
@@ -194,10 +213,32 @@ const brain: Brain =
           : undefined,
       );
 
+// v4.0 主感知：PC 本地库。createPcSource 初始化失败（配置坏/实现抛错）就 pc=undefined，
+// 整轮退回 v3 的 OCR 路径，并落一条事件说明原因（别让人以为「配了 auto 却一直没走 PC」是玄学）。
+const pcConfig: PcConfig = { mode: "auto", ...(fileConfig.pc ?? {}) };
+let pc: PcSource | undefined;
+try {
+  pc = createPcSource(pcConfig);
+  eventLog.append("note", { stage: "pc-init", ok: true, mode: pcConfig.mode }, { src: "pc" });
+  // 没填 expectAccount 时不拦，但要吼一声：PC 微信登的是哪个号，读到的就是哪个号的聊天。
+  // 万一 PC 登着别的号，白名单里同名的群会把话回到手机上 —— 这种错很难事后发现。
+  if (pcConfig.mode !== "ocr" && !pcConfig.expectAccount) {
+    eventLog.append(
+      "note",
+      { stage: "pc-account-unset", warn: "pc.expectAccount 没填：不校验 PC 登录账号，可能读到别的号的聊天" },
+      { src: "pc" },
+    );
+  }
+} catch (err) {
+  pc = undefined;
+  eventLog.append("note", { stage: "pc-init", error: (err as Error).message, mode: pcConfig.mode }, { src: "pc" });
+}
+
 const autoCfg: AutoChatConfig = {
   ...DEFAULT_AUTOCHAT,
   ...fileConfig.autochat,
   policy: { ...(fileConfig.autochat?.policy ?? {}), ...(fileConfig.policy ?? {}) },
+  pc: pcConfig,
   rowTapX: fileConfig.autochat?.rowTapX ?? Math.round(graph.device.screen.w * 0.3),
   forceChat: arg("chat", "") || undefined,
   noSend,
@@ -214,6 +255,11 @@ const autoCfg: AutoChatConfig = {
           recent.push(now);
           judgmentTimes.set(ctx.chat, recent);
         }
+        // 同一个会话已经有待办在等主模型时别再挂一条。
+        // v4 的 PC 分支 4s 一拍：消息攒在合并窗口里、每拍到点都会再判一次「要回」，
+        // 不判重的话同一批消息能在一分钟里挂出四五条待办，主模型被反复叫醒问同一件事。
+        const open = pending.list().find((i) => i.chat === ctx.chat);
+        if (open) return open.id;
         const item = pending.add(ctx);
         return item.id;
       }
@@ -300,6 +346,10 @@ let offlineSinceAt = 0;
 let lastRecoverAt = 0;
 let lastAlertAt = 0;
 
+// 认人名册：头像认身份、OCR 昵称投票起名（见 src/perception/people.ts）
+const people = new PeopleBook(join(dataDir, "people.json"));
+people.load();
+
 const auto = new AutoChat({
   device: { adb, injector, ime },
   actuator,
@@ -307,6 +357,7 @@ const auto = new AutoChat({
   graph,
   world,
   brain,
+  pc,
   collectSticker: async () => {
     // 收藏要先过视觉打标（判断好不好玩）。本机没起 Ollama 时直接说清楚，
     // 不要真去长按气泡、更不要卡 60s 等模型超时 —— 那会把整轮 tick 拖死。
@@ -326,6 +377,9 @@ const auto = new AutoChat({
   // 搜索兜底要打字：把输入法和切换器交给 autochat，navigate.enterChat 点行失败时会走搜索
   ime,
   withIme: withAutomationIme,
+  people,
+  pendingOpen: (chat: string) =>
+    Boolean(pending?.list().some((i) => i.chat === chat) || pending?.busy(chat)),
   config: autoCfg,
 });
 
@@ -357,7 +411,7 @@ const control = async (action: string, opts: { chat?: string } = {}): Promise<{ 
     case "tick": {
       if (opts.chat) auto.forceChatOnce = opts.chat;
       const r = await exclusive("tick", () => auto.tick());
-      state.lastTick = { at: Date.now(), acted: r.acted, reason: r.reason, replied: r.replied, chat: r.chat };
+      state.lastTick = { at: Date.now(), acted: r.acted, reason: r.reason, replied: r.replied, chat: r.chat, source: r.source };
       return { ok: true, message: JSON.stringify(r) };
     }
     default:
@@ -472,8 +526,65 @@ const replyCfg = {
   stickerCooldownMin: fileConfig.reply?.stickerCooldownMin ?? 10,
   /** 模型没给情绪时，引擎按文字猜一个补上（2026-11-19：爬山群 21 条全军覆没，全是裸文字） */
   stickerFallback: fileConfig.reply?.stickerFallback ?? true,
+  /** 一条回复最多拆成几条短句发（0/1 = 不拆） */
+  segmentsMax: Math.max(0, Math.min(12, Number(fileConfig.reply?.segmentsMax ?? 8))),
 };
 const lastStickerAt = new Map<string, number>();
+
+// 看图：只在主模型明确要看图时调一次（见 readImage）。用本地 qwen3-vl，图不进主模型上下文。
+/**
+ * DeepSeek 官方 API key：环境变量优先，其次 data/deepseek-key.txt。
+ *
+ * 为什么要单独一把（2026-11-23 用户提的）：主模型走的是百炼 token-plan 的
+ * Anthropic 兼容口子，那边不吃图；DSH 里存的 `sk-sp-...` 也只能走它自己的网关
+ * （我拿它直连 api.deepseek.com 试过，401）。所以识图/搜索要单独配一把
+ * platform.deepseek.com 上创建的 key。
+ */
+function readDeepseekKey(): string {
+  const env = String(process.env.DEEPSEEK_API_KEY ?? "").trim();
+  if (env.startsWith("sk-") && !env.startsWith("sk-sp-")) return env;
+  try {
+    const fromFile = readFileSync(join(dataDir, "deepseek-key.txt"), "utf8").trim();
+    if (fromFile.startsWith("sk-")) return fromFile;
+  } catch {
+    /* 没配就是没配 */
+  }
+  return "";
+}
+
+const deepseekKey = readDeepseekKey();
+
+/**
+ * 百炼（token-plan）的 key：DSH 已经在用它跑对话，这里直接复用。
+ *
+ * 为什么（2026-11-23 实测）：这个 OpenAI 兼容口子**支持图片输入** ——
+ * qwen4-max 3.6 秒、qwen3.7-plus 4.9 秒，都能正确说出图里是什么；
+ * 而 glm-5.2 会明确报「只支持文本」。所以识图不用另买 key，也不用本机 4B 小模型。
+ */
+function readBailianKey(): string {
+  const env = String(process.env.BAILIAN_API_KEY ?? "").trim();
+  if (env) return env;
+  for (const name of ["bailian-key.txt", "dashscope-key.txt"]) {
+    try {
+      const k = readFileSync(join(dataDir, name), "utf8").trim();
+      if (k) return k;
+    } catch {
+      /* 没配就继续 */
+    }
+  }
+  return "";
+}
+
+const bailianKey = readBailianKey();
+
+const vision = new VisionDescriber({
+  // 优先级：百炼 qwen4-max（便宜快、已验证支持图片）> DeepSeek 官方 > 本机 ollama
+  ...(bailianKey
+    ? { provider: "bailian" as const, apiKey: bailianKey, baseUrl: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1", model: "qwen4-max" }
+    : deepseekKey
+      ? { provider: "deepseek" as const, apiKey: deepseekKey, baseUrl: "https://api.deepseek.com", model: "deepseek-flash" }
+      : { provider: "ollama" as const, apiKey: "", url: fileConfig.ocr?.vlUrl, model: fileConfig.ocr?.vlModel }),
+});
 
 
 
@@ -488,6 +599,13 @@ async function sendReplyInner(
   chat: string,
   kind: ReplyKind,
 ): Promise<{ ok: boolean; reason?: string; textSent?: boolean; stickerSent?: boolean; mood?: string }> {
+  // 发之前先唤醒屏幕：手机息屏时 enterChat 会一直失败，待办就卡在「已认领」上，
+  // 表现就是「突然不说话了」（2026-12-04 真机：14:28 模型回了，发送卡在 sticker-page=list）。
+  try {
+    await adb.shell("input keyevent KEYCODE_WAKEUP", 15000);
+    await new Promise((r) => setTimeout(r, 300));
+  } catch {}
+
   if (!(await enterChat(chat))) return { ok: false, reason: `进不到会话「${chat}」` };
 
   let textSent = false;
@@ -507,10 +625,24 @@ async function sendReplyInner(
   }
 
   if (text) {
-    const skill = registry.get("wechat.send_text");
-    if (!skill) return { ok: false, reason: "没有 wechat.send_text 技能" };
+    // 一句太长就拆成几条短句发（用户 2026-11-23：不是"连发两条"这种玩法，
+    // 而是真人打字本来就这样）。拆的规矩见 src/text/split.ts。
+    const segments = splitReplySegments(text, {
+      // 0 = 不限：真人想说的多就拆成四五条，别拿一个数字卡死
+      ...(replyCfg.segmentsMax > 0 ? { maxSegments: replyCfg.segmentsMax } : { maxSegments: 0 }),
+    });
+    const multi = segments.length > 1;
+    if (multi) {
+      eventLog.append(
+        "note",
+        { stage: "reply-segments", chat, n: segments.length, lens: describeSegments(segments) },
+        { src: "handoff" },
+      );
+    }
+    const skill = registry.get(multi ? "wechat.send_texts" : "wechat.send_text");
+    if (!skill) return { ok: false, reason: `没有 ${multi ? "wechat.send_texts" : "wechat.send_text"} 技能` };
     const result = await withAutomationIme(async () => {
-      const r = await skillsRunner.run(skill, { text });
+      const r = await skillsRunner.run(skill, multi ? { texts: segments.join("\n") } : { text });
       return { ok: r.ok, reason: r.reason };
     });
     if (!result.ok) return { ok: false, reason: result.reason };
@@ -687,11 +819,146 @@ async function readLinkInner(chat: string, which?: number): Promise<{ ok: boolea
   return { ok: true, text: text.slice(0, 6000), via: "article" };
 }
 
+/**
+ * 看一眼会话里的图片（对方发的），让本地视觉模型描述出来。
+ *
+ * 为什么要按需（2026-11-23 用户提的）：OCR 把聊天里的图片统一标成「[图片]」是为了不混乱，
+ * 但主模型就只知道「他发了张图」，接话只能瞎猜。每张都描述又太贵 —— 所以做成工具：
+ * 只在主模型觉得「得看看这张图」的时候调一次。
+ */
+async function readImage(
+  chat: string,
+  which?: number,
+  opts: { localId?: number; hash?: string; at?: number } = {},
+): Promise<{ ok: boolean; text?: string; reason?: string; kind?: string; rect?: { x: number; y: number; w: number; h: number } }> {
+  // PC 快路径：缓存里的缩略图是明文 jpg，文件名带 local_id，直接看，2 秒内出结果。
+  if (opts.hash && opts.localId) {
+    const hit = findLocalImage(opts.hash, opts.localId, { ...(opts.at ? { at: opts.at } : {}) });
+    if (hit) {
+      try {
+        const r = await vision.describeFile(hit.path);
+        eventLog.append(
+          "note",
+          { stage: "read-image-pc", chat, localId: opts.localId, ok: r.ok, chars: r.text.length, file: hit.path },
+          { src: "handoff" },
+        );
+        if (r.ok) return { ok: true, text: r.text, kind: "pc-image" };
+      } catch (err) {
+        eventLog.append("note", { stage: "read-image-pc", chat, error: (err as Error).message }, { src: "handoff" });
+      }
+    }
+  }
+  if (!(await enterChat(chat))) return { ok: false, reason: `进不到会话「${chat}」` };
+  // 先滚到最底：最新那张图通常在最下面。不滚的话，进会话看到的是上次停留的位置，
+  // 新图直接在第一屏之外 —— 真机 2026-12-02 就是这么判「这一屏没看到图片」的。
+  await scrollToBottom(adb, 2).catch(() => {});
+  let frame = await adb.screencap();
+  const bmp = decodeFrame(frame);
+  const area = rectOf(graph, "chat", "message_area", bmp.width, bmp.height);
+  // 只看对方发的：自己的图没有信息量，而且常常是引用别人的
+  let bubbles = findImageBubbles(bmp, area).filter((b) => b.side === "left");
+  if (bubbles.length === 0) {
+    // 还是没看到：往上翻两屏找更早的图（对方可能连发了几张，最新一张在屏幕上方）
+    for (let i = 0; i < 2; i++) {
+      const x = Math.round(bmp.width / 2);
+      await adb.shell(`input swipe ${x} ${Math.round(bmp.height * 0.33)} ${x} ${Math.round(bmp.height * 0.75)} 220`, 15000);
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    frame = await adb.screencap();
+    const bmp2 = decodeFrame(frame);
+    bubbles = findImageBubbles(bmp2, area).filter((b) => b.side === "left");
+    if (bubbles.length === 0) return { ok: false, reason: "这一屏没看到对方发的图片（要往上翻）" };
+  }
+  const n = which === undefined ? 1 : Math.max(1, Math.min(bubbles.length, Math.round(Number(which) || 1)));
+  const bubble = bubbles[bubbles.length - n]!;
+
+  // 先按「人看图的顺序」来：点开气泡 → 全屏预览 → 截原图 → 退回会话。
+  // 聊天里那个只是缩略图（真机 354×264），直接识别细节全丢（2026-11-23 用户指出）。
+  let piece = crop(bmp, bubble.rect);
+  let opened = false;
+  // 只有「大图」才点开：聊天里的照片/截图是大气泡（真机 600+ 宽），
+  // 表情和小程序卡片是小气泡 —— 点它们会弹表情商店/小程序，白跑一趟
+  // （2026-11-23 实测点了一个 204×158 的，开的是 WxaLiteAppLiteUI 小游戏容器）。
+  // 两个条件一起看，才敢点：
+  //   ① 够宽（≥42% 屏宽）：聊天里的照片/截图一般是 600~800 宽，表情 200~400
+  //   ② 不像正方形：表情包几乎都是 1:1（真机 356×356），点它会弹表情商店/小程序
+  // 2026-11-23 实测：356×356 的贴纸够宽但点下去开的是 WxaLiteAppLiteUI；
+  // 而且表情本来就是原图，缩略图识别没损失，只有照片才需要点开看细节。
+  const w = bubble.rect.w;
+  const h = bubble.rect.h;
+  const bigEnough = w >= Math.round(bmp.width * 0.3) && Math.abs(w - h) > Math.max(w, h) * 0.08;
+  try {
+    const cx = Math.round(bubble.rect.x + bubble.rect.w / 2);
+    const cy = Math.round(bubble.rect.y + bubble.rect.h / 2);
+    if (bigEnough) await actuator.tapPoint(cx, cy, 60);
+    let focusAfterTap = "";
+    for (let i = 0; i < (bigEnough ? 6 : 1); i++) {
+      await new Promise((r) => setTimeout(r, 450));
+      const f = await adb.focus();
+      focusAfterTap = f.component;
+      if (/gallery|imagepreview|imageviewer/i.test(f.component)) {
+        opened = true;
+        break;
+      }
+    }
+    eventLog.append(
+      "note",
+      { stage: "read-image-tap", chat, which: n, at: { cx, cy }, big: bigEnough, focus: focusAfterTap, opened },
+      { src: "handoff" },
+    );
+    // 不管有没有点开，都必须回到会话页 —— 点开的可能是小程序/表情商店
+    if (!opened && bigEnough) {
+      for (let i = 0; i < 3; i++) {
+        const now = detectPage(decodeFrame(await adb.screencap()), await adb.focus());
+        if (now.page === "chat") break;
+        await adb.shell("input keyevent KEYCODE_BACK", 15000);
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      const settled = detectPage(decodeFrame(await adb.screencap()), await adb.focus());
+      if (settled.page !== "chat") await enterChat(chat);
+    }
+    if (opened) {
+      await new Promise((r) => setTimeout(r, 500));
+      const big = decodeFrame(await adb.screencap());
+      const box = contentBounds(big, { margin: 2 });
+      if (box && box.w >= 120 && box.h >= 120) piece = crop(big, box);
+      eventLog.append(
+        "note",
+        { stage: "read-image-open", chat, which: n, thumb: `${bubble.rect.w}x${bubble.rect.h}`, full: `${piece.width}x${piece.height}` },
+        { src: "handoff" },
+      );
+      // 退回会话页；退不回去就重新进（别把手机留在预览页）
+      await adb.shell("input keyevent KEYCODE_BACK", 15000);
+      await new Promise((r) => setTimeout(r, 600));
+      const back = detectPage(decodeFrame(await adb.screencap()), await adb.focus());
+      if (back.page !== "chat") await enterChat(chat);
+    }
+  } catch (err) {
+    eventLog.append("note", { stage: "read-image-open", chat, error: (err as Error).message }, { src: "handoff" });
+  }
+  const maxW = Number(fileConfig.ocr?.vlMaxWidth ?? 720);
+  const scaled = piece.width > maxW ? resizeBitmap(piece, maxW) : piece;
+  try {
+    const r = await vision.describe(scaled);
+    eventLog.append(
+      "note",
+      { stage: "read-image", chat, which: n, w: piece.width, h: piece.height, opened, ok: r.ok, chars: r.text.length },
+      { src: "handoff" },
+    );
+    if (!r.ok) return { ok: false, reason: "视觉模型没看出内容" };
+    return { ok: true, text: r.text, kind: "image", rect: { x: bubble.rect.x, y: bubble.rect.y, w: bubble.rect.w, h: bubble.rect.h } };
+  } catch (err) {
+    eventLog.append("note", { stage: "read-image", chat, error: (err as Error).message }, { src: "handoff" });
+    return { ok: false, reason: `识图失败：${(err as Error).message}` };
+  }
+}
+
 const daemon = await startDaemonServer(
-  { world, auto, registry, runner: skillsRunner, eventLog, eventFile, state, control, probe, pending, sendReply, readLink, say, allowPendingInject: flag("allow-pending-inject"), exclusive, stickers, token: fileConfig.token,
+  { world, auto, registry, runner: skillsRunner, eventLog, eventFile, state, control, probe, pending, sendReply, readLink, readImage: (chat: string, which?: number, opts?: { localId?: number; hash?: string; at?: number }) =>
+      exclusive("read-image", () => readImage(chat, which, opts), 60000), say, recall: (chat: string, query: string) => auto.recall(chat, query), memoryOf: (chat: string) => auto.memoryOf(chat), onReplied: (chat: string, text: string) => auto.noteSent(chat, text), opportunities: () => auto.opportunities(), noteMemory: (chat: string, payload: unknown) => auto.noteMemory(chat, payload as Parameters<typeof auto.noteMemory>[1]), allowPendingInject: flag("allow-pending-inject"), exclusive, stickers, token: fileConfig.token,
     // 交接路径（/pending/reply）发出去之后也要挂同一个冷却，否则引擎自己发和
     // 主模型发是两套节奏：交接那边不冷却，就会同一会话连着叫醒好几次。
-    perChatCooldownMs: autoCfg.perChatCooldownMs,
+    perChatCooldownMs: autoCfg.perChatCooldownMs, maxReplyChars: autoCfg.policy.maxReplyChars,
     // 判「这条不接」之后冷却多久再看下一批。默认 5 分钟（server 里的 DEFAULT_SKIP_COOLDOWN_MS），
     // 真机上群里一热，5 分钟攒 20 条、再来还是判不接 —— 看着就是一小时没人（2026-11-20 用户连问三次）。
     ...(typeof fileConfig.reply?.skipCooldownMin === "number"
@@ -710,7 +977,10 @@ console.log(
       http: `http://127.0.0.1:${daemon.port}`,
       intervalSec,
       dryRun,
+      vision: vision.provider(),
+      search: deepseekKey ? "deepseek" : "bing",
       brain: brain.name,
+      pc: { mode: pcConfig.mode, available: Boolean(pc) },
       policy: autoCfg.policy,
       once,
     },
@@ -728,16 +998,31 @@ if (once) {
 
 let timer: NodeJS.Timeout | null = null;
 let stopping = false;
+/**
+ * 这一拍之后等多久再跑下一拍。
+ *
+ * v4 的 PC 读取是毫秒级（读库 + 解码），没道理还跟着 OCR 的 20s 节奏走 ——
+ * 消息进库到引擎看见，原来最坏 20s，现在可以压到 pc.pollMs（默认 4s）。
+ * OCR 那一路完全不变：还是 --interval（默认 20s），因为一次 tick 真要占设备 6–8s。
+ */
+let tickWaitMs = intervalSec * 1000;
+function pickTickWait(source?: "pc" | "ocr"): number {
+  const poll = pcConfig.pollMs ?? 0;
+  if (pc && pcConfig.mode !== "ocr" && source === "pc" && poll > 0) {
+    return Math.max(1000, poll);
+  }
+  return intervalSec * 1000;
+}
 
 async function loop(): Promise<void> {
   if (stopping) return;
   if (state.paused) {
-    timer = setTimeout(loop, intervalSec * 1000);
+    timer = setTimeout(loop, tickWaitMs);
     return;
   }
   try {
     if (deviceBusy) {
-      timer = setTimeout(loop, intervalSec * 1000);
+      timer = setTimeout(loop, tickWaitMs);
       return;
     }
     const result = await exclusive("tick", () => auto.tick());
@@ -746,7 +1031,9 @@ async function loop(): Promise<void> {
       offlineStrikes = 0;
       offlineSinceAt = 0;
     }
-    state.lastTick = { at: Date.now(), acted: result.acted, reason: result.reason, replied: result.replied, chat: result.chat };
+    state.lastTick = { at: Date.now(), acted: result.acted, reason: result.reason, replied: result.replied, chat: result.chat, source: result.source };
+    // 这一拍走的是 PC 就用 pc.pollMs 的节奏，退回 OCR 就回到 --interval
+    tickWaitMs = pickTickWait(result.source);
     world.save(); // 每轮落盘：强杀进程时也不至于丢光会话状态
     // 没有白名单未读 → 顺手做一次收藏巡检（不然红点被读掉后永远收不到新表情）
     if (
@@ -762,7 +1049,7 @@ async function loop(): Promise<void> {
         console.log(`[collect-pass] 出错：${(err as Error).message}`);
       }
     }
-    console.log(`[tick] ${new Date().toISOString()} acted=${result.acted} replied=${result.replied ?? false} chat=${result.chat ?? "-"} ${result.reason} (${result.ms}ms)`);
+    console.log(`[tick] ${new Date().toISOString()} source=${result.source ?? "-"} acted=${result.acted} replied=${result.replied ?? false} chat=${result.chat ?? "-"} ${result.reason} (${result.ms}ms)`);
   } catch (err) {
     const message = (err as Error).message;
     const kind = classifyDeviceError(message);
@@ -797,7 +1084,7 @@ async function loop(): Promise<void> {
       console.log(`[tick] 出错：${message}`);
     }
   }
-  if (!stopping) timer = setTimeout(loop, offlineStrikes > 0 ? OFFLINE_RETRY_MS : intervalSec * 1000);
+  if (!stopping) timer = setTimeout(loop, offlineStrikes > 0 ? OFFLINE_RETRY_MS : tickWaitMs);
 }
 
 const shutdown = async () => {

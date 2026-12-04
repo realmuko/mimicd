@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  contentBounds,
   colorHist,
   crop,
   dhash,
@@ -160,4 +161,45 @@ test("stickerSimilarity：同一张图缩放后判同，不同配色判异", () 
   );
   const diff = stickerSimilarity(big, other);
   assert.equal(diff.same, false);
+});
+
+
+// ---- 点开图片后的「黑底找图」（2026-11-23 读图改成先点开再识别）----
+
+function blackCanvas(w, h) {
+  const data = Buffer.alloc(w * h * 4, 0);
+  for (let i = 0; i < w * h; i++) data[i * 4 + 3] = 255;
+  return { width: w, height: h, data };
+}
+
+test("contentBounds：黑底中间一块亮图能框出来", () => {
+  const bmp = blackCanvas(400, 300);
+  for (let y = 60; y < 240; y++) {
+    for (let x = 80; x < 320; x++) {
+      const p = (y * 400 + x) * 4;
+      bmp.data[p] = 200;
+      bmp.data[p + 1] = 180;
+      bmp.data[p + 2] = 160;
+    }
+  }
+  const box = contentBounds(bmp);
+  assert.ok(box, "应该框出内容");
+  assert.equal(box.x, 80);
+  assert.equal(box.y, 60);
+  assert.equal(box.w, 240);
+  assert.equal(box.h, 180);
+});
+
+test("contentBounds：整屏纯黑返回 null（图没加载出来）", () => {
+  assert.equal(contentBounds(blackCanvas(200, 200)), null);
+});
+
+test("contentBounds：margin 能往里收一点（去掉边缘亮线）", () => {
+  const bmp = blackCanvas(100, 100);
+  for (let y = 10; y < 90; y++) for (let x = 10; x < 90; x++) {
+    const p = (y * 100 + x) * 4;
+    bmp.data[p] = 255; bmp.data[p + 1] = 255; bmp.data[p + 2] = 255;
+  }
+  const box = contentBounds(bmp, { margin: 3 });
+  assert.deepEqual(box, { x: 13, y: 13, w: 74, h: 74 });
 });

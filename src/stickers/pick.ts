@@ -53,8 +53,16 @@ export function pickSticker<T extends StickerCandidate>(
   const matched = m ? cands.filter((c) => c.entry.mood === m || c.entry.tags.includes(m)) : [];
   const list = matched.length > 0 ? matched : cands;
 
+  // 排序：先「发过几次」少的，再「最久没发」的，最后按有趣度。
+  // 只按「最久没发」排有个坑（2026-11-23 实测）：池子里就那几张、发送间隔又长，
+  // 排序每次稳定地落到同一张上 —— 41 小时里同一张贴纸被发了 20 次、21 张图撑了 72 次发送。
+  // 先摊开发送次数，才叫真轮换。
+  const sendCount = (c: T) => c.entry.sends.length;
   const sorted = [...list].sort(
-    (a, b) => lastSentAt(a.entry) - lastSentAt(b.entry) || b.entry.funny - a.entry.funny,
+    (a, b) =>
+      sendCount(a) - sendCount(b) ||
+      lastSentAt(a.entry) - lastSentAt(b.entry) ||
+      b.entry.funny - a.entry.funny,
   );
   const chosen = sorted[0];
   if (!chosen) return { chosen: undefined, tooFresh: false };
