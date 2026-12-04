@@ -132,6 +132,9 @@ export function formatPendingPrompt(item, moods = null) {
   // 上下文隔离：同一个 DSH 会话可能同时接几个群的消息（或者你带着上一个群的记忆），
   // 不写死这条，主模型很容易把别处的话题带进来（2026-11-18 用户明确要求不串话题）。
   lines.push("这条只属于上面这个会话：别把别的群/私聊里的事带进来，也别在这里提别处的聊天内容。");
+  if (Array.isArray(item?.topicKeywords) && item.topicKeywords.length > 0) {
+    lines.push(`引擎总结的当前话题：${item.topicKeywords.slice(0, 6).join(" / ")}`);
+  }
   const persona = loadPersonaText(item?.chat);
   if (persona) {
     lines.push("");
@@ -172,6 +175,7 @@ export function formatPendingPrompt(item, moods = null) {
     lines.push("群友有昵称就按昵称说话，别张冠李戴。");
     lines.push("大多数时候你是在**反应**（笑、骂、惊讶、自嘲、追问），不是在点评：别分析、别总结、别下结论。");
     lines.push("有人起哄、玩梗、互相拆台时，跟着玩比讲道理好笑；别当理中客。");
+    lines.push("先在心里总结当前话题：同一话题你已经说过、又没有新信息，就别再接；换了话题或有新料才开口。");
     lines.push("不懂就先搜：拿不准的东西用 wechat_web_search 搜一下再决定接不接；搜不到就问一句或者不说，别装懂。");
     lines.push("别每句都用同一个开头（笑死/啊这/不是/确实），十句里最多一次。");
     lines.push(

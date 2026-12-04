@@ -40,6 +40,7 @@ import {
   type StylePair,
   type StyleProfile,
 } from "../context/style-learn.ts";
+import { summarizeTopic } from "../context/topic.ts";
 import { MemoryStore, recallMemory } from "../memory/store.ts";
 import { RuleExtractor } from "../memory/extract.ts";
 import { dreamAll } from "../memory/dream.ts";
@@ -1238,6 +1239,26 @@ export class AutoChat {
       return { acted: true, chat: name, replied: false, reason: "消息太旧，不翻旧账（要回就得引用）", ms: Date.now() - t0 };
     }
 
+    // 话题门（v5.1）：同一话题、自己刚说过，就别每句都接；换个话题才重新开口。
+    const topicDigest = summarizeTopic(
+      batchMsgs.map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })),
+    );
+    const chatNow = d.world.chat(name);
+    const lastOwnAt = (chatNow.ownReplies ?? []).at(-1)?.at ?? 0;
+    if (
+      chatNow.kind === "group" &&
+      !decision.directed &&
+      chatNow.topicHash === topicDigest.hash &&
+      lastOwnAt > 0 &&
+      Date.now() - lastOwnAt < 8 * 60_000
+    ) {
+      d.eventLog?.append(
+        "intent.skipped",
+        { chat: name, reason: `还是「${topicDigest.keywords.slice(0, 3).join("/")}」，先听他们说`, via: "pc" },
+        { src: "policy" },
+      );
+      return { acted: true, chat: name, replied: false, reason: "同一话题，先听", ms: Date.now() - t0 };
+    }
     const ownTexts = new Set(
       (d.world.chat(name).ownReplies ?? []).slice(-80).map((r) => String(r.text ?? "").trim()),
     );
@@ -1262,6 +1283,7 @@ export class AutoChat {
       ...(d.world.chat(name).wantToSay ? { wantToSay: d.world.chat(name).wantToSay } : {}),
       ...(slang.length ? { slang } : {}),
       ...(styleLearnText ? { styleLearn: styleLearnText } : {}),
+      ...(topicDigest.keywords.length ? { topicKeywords: topicDigest.keywords } : {}),
     };
 
     if (this.#cfg.handoff) {
@@ -1281,6 +1303,8 @@ export class AutoChat {
         d.eventLog?.append("note", { chat: name, skip: "handoff-capped", via: "pc" }, { src: "handoff" });
         return { acted: true, chat: name, replied: false, reason: "群聊判断太频繁，这一轮不挂待办", ms: Date.now() - t0 };
       }
+      d.world.patch(name, { topicHash: topicDigest.hash, topicKeywords: topicDigest.keywords });
+      d.world.save();
       d.eventLog?.append("intent.pending", { chat: name, id, reason: "交给主模型", via: "pc" }, { src: "handoff" });
       return { acted: true, chat: name, replied: false, reason: `已挂起等主模型（${id.slice(0, 8)}）`, ms: Date.now() - t0 };
     }

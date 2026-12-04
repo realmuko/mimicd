@@ -40,6 +40,7 @@ export interface PendingItem {
   directed?: boolean;
   /** v5：群里的接话实录（学口气） */
   styleLearn?: string;
+  topicKeywords?: string[];
   /** PC 快路径：会话 hash（缩略图目录名） */
   pcHash?: string;
   status: "open" | "replied" | "skipped" | "expired";
@@ -85,6 +86,7 @@ export class PendingQueue {
       ...(ctx.slang?.length ? { slang: ctx.slang.slice(0, 8) } : {}),
       ...(ctx.directed ? { directed: true } : {}),
       ...(ctx.styleLearn ? { styleLearn: ctx.styleLearn } : {}),
+      ...(ctx.topicKeywords?.length ? { topicKeywords: ctx.topicKeywords.slice(0, 8) } : {}),
       ...(ctx.pcHash ? { pcHash: ctx.pcHash } : {}),
       createdAt: now,
       expiresAt: now + this.#ttlMs,
