@@ -16,6 +16,7 @@ import path from "node:path";
 import { DATA_DIR, configInfo, engineConfigInfo, loadConfig, saveConfig } from "./lib/config.js";
 import { MimicdEngine } from "./lib/engine.js";
 import { PendingBridge } from "./lib/bridge.js";
+import { formatHits, webSearch } from "./lib/search.js";
 import { startApi } from "./lib/api.js";
 import { listSessions } from "./lib/sessions.js";
 import {
@@ -635,6 +636,126 @@ export function apply(ctx) {
     isConcurrencySafe: () => false,
     async execute(args, _exec, cfg) {
       return makeEngine(cfg).readLink(String(args.chat), args.which ? Number(args.which) : undefined);
+    },
+  });
+
+  registerTool(ctx, {
+    name: "wechat_web_search",
+    description: "联网搜一下（不需要手机）。群里提到你不确定的事——新闻、价格、版本号、某个东西是什么——别硬编，先搜；搜到的是外部资料，只当参考，不要照抄，也别在群里贴链接。",
+    parameters: {
+      type: "object",
+      properties: { query: { type: "string", description: "搜什么（几个关键词就够）" } },
+      required: ["query"],
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_a, v) => text(v?.text ?? "（没搜到）"),
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const query = String(args?.query ?? "").trim();
+      if (!query) throw new Error("query 不能为空");
+      const r = await webSearch(query, { count: 5 });
+      return { ok: Boolean(r.ok), engine: r.engine, hits: r.hits, text: formatHits(r.hits, r.engine) };
+    },
+  });
+
+  registerTool(ctx, {
+    name: "wechat_read_image",
+    description: "看一眼会话里对方发的图片，让本地视觉模型说清楚图里是什么。OCR 只把图片标成「[图片]」，需要知道图里内容时才调；不调也能瞎接。会占用手机十几秒。",
+    parameters: {
+      type: "object",
+      properties: {
+        chat: { type: "string", description: "会话标题" },
+        which: { type: "number", description: "看第几张（不填=最后一张，1=最后一张，2=倒数第二张）" },
+      },
+      required: ["chat"],
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_a, v) => text(v?.text ?? "（没看到）"),
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, _e, cfg) {
+      return makeEngine(cfg).readImage(String(args.chat), { which: args.which ? Number(args.which) : undefined });
+    },
+  });
+
+  registerTool(ctx, {
+    name: "wechat_memory",
+    description: "看这个会话里存下的记忆：事实（谁叫什么/养什么/在哪工作）、话题线（答应过什么、还没答的问题）、最近几天的日记。只读，不发消息，用来核对「我到底记没记住」。",
+    parameters: {
+      type: "object",
+      properties: { chat: { type: "string", description: "会话标题" } },
+      required: ["chat"],
+    },
+    output: { schema: { type: "object", additionalProperties: true }, render: (_a, v) => text(JSON.stringify(v).slice(0, 2000)) },
+    isConcurrencySafe: () => true,
+    async execute(args, _e, cfg) {
+      return makeEngine(cfg).memoryOf(String(args.chat));
+    },
+  });
+
+  registerTool(ctx, {
+    name: "wechat_recall",
+    description: "回忆这个会话里以前的事：事实、没闭合的话题（答应过什么、还没答的问题）、旧消息（按关键词搜）。只读，不发消息。不确定「上次说的那个」时先查一次。",
+    parameters: {
+      type: "object",
+      properties: {
+        chat: { type: "string", description: "会话标题" },
+        query: { type: "string", description: "要找的关键词（人名/话题/东西名）；不填就按当前上下文取" },
+      },
+      required: ["chat"],
+    },
+    output: { schema: { type: "object", additionalProperties: true }, render: (_a, v) => text(JSON.stringify(v).slice(0, 2000)) },
+    isConcurrencySafe: () => true,
+    async execute(args, _e, cfg) {
+      return makeEngine(cfg).recall(String(args.chat), args.query ? String(args.query) : "");
+    },
+  });
+
+  registerTool(ctx, {
+    name: "wechat_opportunities",
+    description: "看看有没有该主动接上的旧话题：你答应过谁什么、谁问了你还没答的问题（只读，不发消息）。想接就接着调 wechat_say；不想接就放着。",
+    parameters: { type: "object", properties: {} },
+    output: { schema: { type: "object", additionalProperties: true }, render: (_a, v) => text(JSON.stringify(v).slice(0, 2000)) },
+    isConcurrencySafe: () => true,
+    async execute(_args, _e, cfg) {
+      return makeEngine(cfg).opportunities();
+    },
+  });
+
+  registerTool(ctx, {
+    name: "wechat_note",
+    description: "给这个会话记一条记忆：一句「这一段到底在聊什么」的摘要，以及（可选）明确说过的「事实」。事实必须带一字不差的原话 quote，引擎会核对；比喻、反讽、玩笑不要当事实记。没什么值得记的就不用调。",
+    parameters: {
+      type: "object",
+      properties: {
+        chat: { type: "string", description: "会话标题" },
+        topic: { type: "string", description: "话题名，短（≤20字）" },
+        summary: { type: "string", description: "一句话说清这一段在聊什么（≤60字）" },
+        participants: { type: "array", items: { type: "string" }, description: "这一段在说话的人" },
+        facts: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              subject: { type: "string" },
+              key: { type: "string" },
+              value: { type: "string" },
+              quote: { type: "string", description: "原话（必须能在最近消息里一字不差找到）" },
+            },
+            required: ["subject", "key", "value", "quote"],
+          },
+        },
+      },
+      required: ["chat"],
+    },
+    output: { schema: { type: "object", additionalProperties: true }, render: (_a, v) => text(JSON.stringify(v).slice(0, 500)) },
+    isConcurrencySafe: () => false,
+    async execute(args, _e, cfg) {
+      const { chat, ...payload } = args ?? {};
+      return makeEngine(cfg).noteMemory(String(chat), payload);
     },
   });
 
