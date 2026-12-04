@@ -477,8 +477,7 @@ export function apply(ctx) {
     },
   });
 
-  // 临时停用：DeepSeek 对该 schema 报 400 INVALID_REQUEST（2026-12-04 排查中）
-  if (false) registerTool(ctx, {
+  registerTool(ctx, {
     name: "wechat_plan",
     description:
       "像真人那样分几条发：一次给 1-3 条（可带延迟/表情），引擎按顺序发出去。想接一句再补一句、或者先说话再发表情时用它；只回一句就用 wechat_reply_pending。id 用提示词里给的那个。",
@@ -488,18 +487,15 @@ export function apply(ctx) {
         id: { type: "string", description: "待办 id" },
         messages: {
           type: "array",
-          minItems: 1,
-          maxItems: 3,
+          description: "要发的 1-3 条，按顺序发",
           items: {
             type: "object",
             properties: {
-              text: { type: "string", description: "这一条的文字（≤60 字）" },
-              stickerMood: {
-                type: "string",
-                description: "只发表情时给：开心/无语/敷衍/惊讶/亲昵/嘲讽/委屈（可和 text 同给）",
-              },
-              afterMs: { type: "integer", description: "这条之前停多少毫秒（0-60000），第一条不用填" },
+              text: { type: "string", description: "这一条的文字" },
+              stickerMood: { type: "string", description: "只发表情时给情绪词" },
+              afterMs: { type: "number", description: "这条之前停多少毫秒" },
             },
+            additionalProperties: false,
           },
         },
         reason: { type: "string", description: "给日志看的一句理由" },

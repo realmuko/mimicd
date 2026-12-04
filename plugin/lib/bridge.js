@@ -171,6 +171,7 @@ export function formatPendingPrompt(item, moods = null) {
     lines.push("标「主人」的是账号本人打的字，不是你：别把主人的经历/操作算到你头上，也别评价你没做过的事。");
     lines.push("群友有昵称就按昵称说话，别张冠李戴。");
     lines.push("大多数时候你是在**反应**（笑、骂、惊讶、自嘲、追问），不是在点评：别分析、别总结、别下结论。");
+    lines.push("有人起哄、玩梗、互相拆台时，跟着玩比讲道理好笑；别当理中客。");
     lines.push("不懂就先搜：拿不准的东西用 wechat_web_search 搜一下再决定接不接；搜不到就问一句或者不说，别装懂。");
     lines.push("别每句都用同一个开头（笑死/啊这/不是/确实），十句里最多一次。");
     lines.push(
