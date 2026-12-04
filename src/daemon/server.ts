@@ -14,6 +14,7 @@ import type { SkillRunner } from "../skills/runner.ts";
 import type { World } from "../world/state.ts";
 import type { AutoChat } from "./autochat.ts";
 import type { PendingItem, PendingQueue } from "./pending.ts";
+import { normalizePlan } from "./plan.ts";
 import type { StickerLibrary } from "../stickers/library.ts";
 
 /** 交接回复成功后的每会话冷却：和 DEFAULT_AUTOCHAT.perChatCooldownMs 保持一致 */
@@ -25,7 +26,7 @@ export interface DaemonState {
   paused: boolean;
   dryRun: boolean;
   startedAt: number;
-  lastTick?: { at: number; acted: boolean; reason: string; replied?: boolean; chat?: string };
+  lastTick?: { at: number; acted: boolean; reason: string; replied?: boolean; chat?: string; source?: "pc" | "ocr" };
 }
 
 export interface DaemonDeps {
@@ -58,10 +59,24 @@ export interface DaemonDeps {
   say?: (chat: string, kind: { text?: string; stickerMood?: string }) => Promise<{ ok: boolean; reason?: string; refused?: string }>;
   /** 读链接（交接模式的「眼睛」） */
   readLink?: (chat: string, which?: number) => Promise<{ ok: boolean; text?: string; reason?: string }>;
+  /** 看一眼会话里的图片（对方发的），返回视觉模型的描述 */
+  readImage?: (
+    chat: string,
+    which?: number,
+    opts?: { localId?: number; hash?: string; at?: number },
+  ) => Promise<{ ok: boolean; text?: string; reason?: string; kind?: string; rect?: { x: number; y: number; w: number; h: number } }>;
   /** 表情库（/stickers 给主模型看「现在有哪些情绪可用」） */
   stickers?: StickerLibrary;
   /** 允许 POST /pending/inject（只在本地测链路时打开） */
   allowPendingInject?: boolean;
+  /** 回忆：按关键词翻这个会话的事实/话题/旧消息（只读） */
+  recall?: (chat: string, query: string) => unknown;
+  /** 记忆面板：看这个会话存了哪些事实/话题/日记（只读） */
+  memoryOf?: (chat: string) => unknown;
+  /** 主动搭话的机会（只读：答应过的事 / 没答的问题） */
+  opportunities?: () => unknown;
+  /** 主模型主动记一条记忆（事实必须带原话） */
+  noteMemory?: (chat: string, payload: unknown) => unknown;
   /**
    * /pending/reply 成功后给这个会话挂的冷却（毫秒）。
    * 默认 5 分钟，和 DEFAULT_AUTOCHAT.perChatCooldownMs 一致；装配处可以传
@@ -78,6 +93,8 @@ export interface DaemonDeps {
   /** 设备互斥：/intent 也是「碰手机」的动作，必须和 tick 排同一条队 */
   exclusive?: <T>(label: string, fn: () => Promise<T>) => Promise<T>;
   token?: string;
+  /** 单条回复字符上限（计划校验用） */
+  maxReplyChars?: number;
 }
 
 export interface DaemonServer {
@@ -140,6 +157,9 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
         uptimeMs: Date.now() - deps.state.startedAt,
         lastTick: deps.state.lastTick ?? null,
         device: probe,
+        // v4.0：这一轮到底在用 PC 本地库还是截图 OCR，以及 PC 数据源的健康情况。
+        // 没有它的话，PC 悄悄退回 OCR 时人只能从事件流里猜。
+        source: sourceView(deps.auto),
         run: deps.eventLog.run,
       });
     }
@@ -222,6 +242,34 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
       return send(200, { ok: true, chat, text: text || `[表情:${stickerMood}]` });
     }
 
+    if (req.method === "POST" && url.pathname === "/memory/note") {
+      if (!deps.noteMemory) return send(400, { ok: false, error: "没有配置记忆" });
+      const body = await readJson(req);
+      const chat = String(body["chat"] ?? "").trim();
+      if (!chat) return send(400, { ok: false, error: "chat 不能为空" });
+      return send(200, deps.noteMemory(chat, body));
+    }
+
+    if (req.method === "GET" && url.pathname === "/opportunities") {
+      if (!deps.opportunities) return send(400, { ok: false, error: "没有配置机会列表" });
+      return send(200, { ok: true, items: deps.opportunities() });
+    }
+
+    if (req.method === "GET" && url.pathname === "/memory") {
+      if (!deps.memoryOf) return send(400, { ok: false, error: "没有配置记忆" });
+      const chat = String(url.searchParams.get("chat") ?? "").trim();
+      if (!chat) return send(400, { ok: false, error: "chat 不能为空" });
+      return send(200, deps.memoryOf(chat));
+    }
+
+    if (req.method === "POST" && url.pathname === "/recall") {
+      if (!deps.recall) return send(400, { ok: false, error: "没有配置回忆" });
+      const body = await readJson(req);
+      const chat = String(body["chat"] ?? "").trim();
+      if (!chat) return send(400, { ok: false, error: "chat 不能为空" });
+      return send(200, deps.recall(chat, String(body["query"] ?? "")));
+    }
+
     if (req.method === "POST" && url.pathname === "/pending/inject") {
       if (!deps.pending) return send(400, { ok: false, error: "未开启交接模式" });
       if (!deps.allowPendingInject) return send(403, { ok: false, error: "测试注入没打开（启动时加 --allow-pending-inject）" });
@@ -300,11 +348,13 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
         deps.world.patch(item.chat, { cooldownUntil: now + (deps.perChatCooldownMs ?? DEFAULT_HANDOFF_COOLDOWN_MS) });
         // 回过的消息要从待补发队列里删掉：不清的话下一拍又当欠账捞出来问一遍 ——
         // 真机上同一个群的 9 条刚回完，下一轮又「补发 9 条」跑去问主模型。
-        const shown = new Set(item.messages.map((m) => `${m.from}\u0000${m.text}`));
-        const cleared = deps.world.dropUnsent(item.chat, (m) => shown.has(`${m.from}\u0000${m.text}`));
+        // 回完直接清空这个会话的欠账：只删「本批出现过」的，会把没进批的旧账留到下一拍，
+        // 于是同一批旧消息被反复叫醒、反复回（2026-12-04 用户：「突然开始乱回话」）。
+        const owed = deps.world.peekUnsent(item.chat).length;
+        deps.world.clearUnsent(item.chat);
         deps.world.save();
-        if (cleared > 0) {
-          deps.eventLog.append("note", { stage: "handoff-clear-unsent", chat: item.chat, cleared }, { src: "handoff" });
+        if (owed > 0) {
+          deps.eventLog.append("note", { stage: "handoff-clear-unsent", chat: item.chat, cleared: owed }, { src: "handoff" });
         }
         deps.eventLog.append(
           "note",
@@ -359,6 +409,99 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
       });
     }
 
+    if (req.method === "POST" && url.pathname === "/pending/plan") {
+      if (!deps.pending) return send(400, { ok: false, error: "没有待回复队列" });
+      if (!deps.sendReply) return send(400, { ok: false, error: "没有配置发送" });
+      const body = await readJson(req);
+      const id = String(body["id"] ?? "").trim();
+      const check = normalizePlan(body["plan"] ?? body, {
+        ...(deps.maxReplyChars ? { maxReplyChars: deps.maxReplyChars } : {}),
+      });
+      if (!id) return send(400, { ok: false, error: "id 不能为空" });
+      if (!check.ok || !check.plan) return send(400, { ok: false, error: check.error ?? "计划不合法" });
+      const plan = check.plan;
+      const item = deps.pending.claim(id);
+      if (!item) return send(404, { ok: false, error: `没有待回复项 ${id}（可能已过期）` });
+
+      if (!plan.speak) {
+        deps.pending.finish(id, "(skip)");
+        deps.eventLog.append("intent.skipped", { chat: item.chat, id, reason: plan.reason ?? "这一轮不说" }, { src: "handoff" });
+        const now = Date.now();
+        try {
+          deps.world.patch(item.chat, { cooldownUntil: now + (deps.skipCooldownMs ?? DEFAULT_SKIP_COOLDOWN_MS) });
+          deps.world.clearUnsent(item.chat);
+          deps.world.save();
+        } catch (err) {
+          deps.eventLog.append("note", { stage: "plan-skip-writeback", chat: item.chat, error: (err as Error).message }, { src: "handoff" });
+        }
+        return send(200, { ok: true, id, skipped: true });
+      }
+
+      const sent: string[] = [];
+      for (let i = 0; i < plan.messages.length; i++) {
+        const m = plan.messages[i]!;
+        const wait = m.afterMs ?? 0;
+        if (i > 0 && wait > 0) await new Promise((r) => setTimeout(r, wait));
+        const kind = {
+          ...(m.text ? { text: m.text } : {}),
+          ...(m.stickerMood ? { stickerMood: m.stickerMood } : {}),
+        };
+        const result = await deps.sendReply(item.chat, kind);
+        const wentOut = result.ok || result.textSent === true;
+        if (!wentOut) {
+          if (sent.length === 0) {
+            deps.pending.release(id);
+            return send(422, { ok: false, error: result.reason ?? "发送失败" });
+          }
+          break;
+        }
+        const label = m.text ?? `[表情:${m.stickerMood ?? ""}]`;
+        sent.push(label);
+        deps.eventLog.append(
+          "send.succeeded",
+          { chat: item.chat, text: label, via: "plan", part: i + 1, parts: plan.messages.length },
+          { src: "handoff" },
+        );
+      }
+
+      deps.pending.finish(id, sent[sent.length - 1] ?? "");
+      const now = Date.now();
+      try {
+        const lastOtherId = latestOtherMessageId(deps.world, item);
+        deps.world.markReplied(item.chat, lastOtherId, now, sent[sent.length - 1]);
+        deps.world.patch(item.chat, {
+          cooldownUntil: now + (deps.perChatCooldownMs ?? DEFAULT_HANDOFF_COOLDOWN_MS),
+          ...(plan.topic ? { topic: plan.topic } : {}),
+          wantToSay: plan.wantToSay,
+        });
+        deps.world.clearUnsent(item.chat);
+        deps.world.save();
+      } catch (err) {
+        deps.eventLog.append("note", { stage: "plan-writeback", chat: item.chat, error: (err as Error).message }, { src: "handoff" });
+      }
+      if (deps.onReplied) {
+        try {
+          await deps.onReplied(item.chat, sent[sent.length - 1] ?? "");
+        } catch (err) {
+          deps.eventLog.append("note", { stage: "onReplied", chat: item.chat, error: (err as Error).message }, { src: "handoff" });
+        }
+      }
+      deps.eventLog.append(
+        "plan.executed",
+        {
+          chat: item.chat,
+          id,
+          parts: sent.length,
+          topic: plan.topic ?? null,
+          reason: plan.reason ?? null,
+          know: plan.know ?? null,
+          intent: plan.intent ?? null,
+        },
+        { src: "handoff" },
+      );
+      return send(200, { ok: true, id, sent });
+    }
+
     if (req.method === "POST" && url.pathname === "/pending/skip") {
       const body = await readJson(req);
       const id = String(body["id"] ?? "");
@@ -386,6 +529,23 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
       return item ? send(200, { ok: true, id }) : send(404, { ok: false, error: "没有这个待回复项" });
     }
 
+    if (req.method === "POST" && url.pathname === "/observe/image") {
+      if (!deps.readImage) return send(400, { ok: false, error: "没有配置看图" });
+      const body = await readJson(req);
+      const chat = String(body["chat"] ?? "");
+      const which = body["which"] === undefined ? undefined : Number(body["which"]);
+      const localId = body["localId"] === undefined ? undefined : Number(body["localId"]);
+      const hash = body["hash"] === undefined ? undefined : String(body["hash"]);
+      const at = body["at"] === undefined ? undefined : Number(body["at"]);
+      if (!chat) return send(400, { ok: false, error: "chat 不能为空" });
+      const result = await deps.readImage(chat, which, {
+        ...(Number.isFinite(localId) && localId ? { localId } : {}),
+        ...(hash ? { hash } : {}),
+        ...(Number.isFinite(at) && at ? { at } : {}),
+      });
+      return send(result.ok ? 200 : 422, result);
+    }
+
     if (req.method === "POST" && url.pathname === "/observe/link") {
       if (!deps.readLink) return send(400, { ok: false, error: "没有配置读链接" });
       const body = await readJson(req);
@@ -406,7 +566,14 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
 
     if (req.method === "POST" && url.pathname === "/tick") {
       const result = await deps.auto.tick();
-      deps.state.lastTick = { at: Date.now(), acted: result.acted, reason: result.reason, replied: result.replied, chat: result.chat };
+      deps.state.lastTick = {
+        at: Date.now(),
+        acted: result.acted,
+        reason: result.reason,
+        replied: result.replied,
+        chat: result.chat,
+        source: result.source,
+      };
       return send(200, { ok: true, result });
     }
 
@@ -422,6 +589,46 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   const text = Buffer.concat(chunks).toString("utf8").trim();
   if (!text) return {};
   return JSON.parse(text) as Record<string, unknown>;
+}
+
+/**
+ * /health 的 source 段：active = 引擎最近一轮实际用的感知源，pc = 最近一次 PC health 快照。
+ *
+ * 还没跑过 tick（或跑的是 v3 老版本引擎）时没有 pcHealth，pc.ok 就报 false ——
+ * 宁可说「没确认过」，也别假装 PC 能用。
+ */
+function sourceView(auto: AutoChat): {
+  active: "pc" | "ocr";
+  pc: {
+    ok: boolean;
+    reason?: string;
+    account?: string;
+    dataDir?: string;
+    lastOkAt?: number;
+    decryptMs?: number;
+    /** PC 连续失败后的冷却（auto 模式下冷却期内整轮走 OCR）；0/不出现 = 没在冷却 */
+    cooldownUntil?: number;
+    cooldownLeftMs?: number;
+    /** PC 连续失败次数（成功一轮清零） */
+    fails?: number;
+  };
+} {
+  const health = auto.pcHealth;
+  const cooldown = Number(auto.pcCooldownUntil ?? 0);
+  const fails = Number(auto.pcFails ?? 0);
+  return {
+    active: auto.lastSource ?? "ocr",
+    pc: {
+      ok: health?.ok === true,
+      ...(health?.reason !== undefined ? { reason: health.reason } : {}),
+      ...(health?.account !== undefined ? { account: health.account } : {}),
+      ...(health?.dataDir !== undefined ? { dataDir: health.dataDir } : {}),
+      ...(health?.lastOkAt !== undefined ? { lastOkAt: health.lastOkAt } : {}),
+      ...(health?.decryptMs !== undefined ? { decryptMs: health.decryptMs } : {}),
+      ...(cooldown > Date.now() ? { cooldownUntil: cooldown, cooldownLeftMs: cooldown - Date.now() } : {}),
+      ...(fails > 0 ? { fails } : {}),
+    },
+  };
 }
 
 /**

@@ -94,3 +94,23 @@ test("群聊：正常带冒号的话（不是昵称前缀）不该被误剥", ()
   assert.ok(msgs.length === 1);
   assert.ok(!msgs[0].text.startsWith("："));
 });
+
+test("群聊：昵称离气泡太远时留空，不能把上一个人的名字按到这条上", () => {
+  // 2026-11-27 真机：自己的表情气泡上方没读到昵称，结果被安到「九星噩夜」头上。
+  const lines = [
+    nick("九星噩夜", 100),
+    line("很早以前的一句话", { y: 400, w: 300 }), // 距昵称底边 274px > 170
+  ];
+  const msgs = mergeBubbles(messagesFromOcr(lines, { width: W, group: true, minHeight: 20 }));
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].sender, undefined, "太远就不该归属，交给上层滑屏去补");
+});
+
+test("群聊：昵称就在气泡上方（≤170px）仍然要归属", () => {
+  const lines = [
+    nick("阿蓝", 100),
+    line("贴得很近的一句", { y: 240, w: 300 }), // 距昵称底边 114px
+  ];
+  const msgs = mergeBubbles(messagesFromOcr(lines, { width: W, group: true, minHeight: 20 }));
+  assert.equal(msgs[0].sender, "阿蓝");
+});

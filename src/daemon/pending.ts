@@ -15,13 +15,33 @@ export interface PendingItem {
   chat: string;
   kind: "group" | "dm" | "unknown";
   /** 群聊里每条消息带上发送者昵称，主模型才知道是群里哪个人说的 */
-  messages: Array<{ from: string; text: string; sender?: string }>;
+  messages: Array<{ from: string; text: string; sender?: string; self?: boolean }>;
   createdAt: number;
   /** 过期时间：太久没回就别回了，避免翻旧账 */
   expiresAt: number;
   /** 已回复 / 已跳过 */
   /** 群聊没 @，等主模型判断要不要接 */
   needsJudgment?: boolean;
+  /**
+   * v4.1：PC 路径渲染好的「这一段的局面」（时间轴/断点/引用/我上一句）。
+   * 可选字段 —— V3（OCR）没有它，插件侧就按旧的 12 条渲染，行为逐字不变。
+   */
+  context?: string;
+  /** v4.1 记忆摘录（事实 + 话题线），和 context 一样是可选字段 */
+  memory?: string;
+  /** 主动搭话：不是回复谁，是引擎觉得"该说句话了" */
+  proactive?: boolean;
+  /** 4.2 会话状态（给 Planner 看的） */
+  topic?: string;
+  wantToSay?: string;
+  /** 群里最近常这么说（自动取样） */
+  slang?: string[];
+  /** 这批里有直接点我名 */
+  directed?: boolean;
+  /** v5：群里的接话实录（学口气） */
+  styleLearn?: string;
+  /** PC 快路径：会话 hash（缩略图目录名） */
+  pcHash?: string;
   status: "open" | "replied" | "skipped" | "expired";
   reply?: string;
 }
@@ -50,8 +70,22 @@ export class PendingQueue {
       id: randomUUID(),
       chat: ctx.chat,
       kind: ctx.kind ?? "unknown",
-      messages: ctx.messages.map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })),
+      messages: ctx.messages.map((m) => ({
+        from: m.from,
+        text: m.text,
+        ...(m.sender ? { sender: m.sender } : {}),
+        ...(m.self !== undefined ? { self: m.self } : {}),
+      })),
       needsJudgment: ctx.needsJudgment,
+      ...(ctx.context ? { context: ctx.context } : {}),
+      ...(ctx.memory ? { memory: ctx.memory } : {}),
+      ...(ctx.proactive ? { proactive: true } : {}),
+      ...(ctx.topic ? { topic: ctx.topic } : {}),
+      ...(ctx.wantToSay ? { wantToSay: ctx.wantToSay } : {}),
+      ...(ctx.slang?.length ? { slang: ctx.slang.slice(0, 8) } : {}),
+      ...(ctx.directed ? { directed: true } : {}),
+      ...(ctx.styleLearn ? { styleLearn: ctx.styleLearn } : {}),
+      ...(ctx.pcHash ? { pcHash: ctx.pcHash } : {}),
       createdAt: now,
       expiresAt: now + this.#ttlMs,
       status: "open",
@@ -107,6 +141,14 @@ export class PendingQueue {
     if (!item) return null;
     item.reply = text;
     return item;
+  }
+
+  /** 这个会话有没有正在发送/等结果的待办（已认领、还没写回）。 */
+  busy(chat: string): boolean {
+    for (const item of this.#items.values()) {
+      if (item.chat === chat && item.status === "replied" && !item.reply) return true;
+    }
+    return false;
   }
 
   skip(id: string): PendingItem | null {

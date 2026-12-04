@@ -122,7 +122,7 @@ test("叫醒失败会重试，最多 3 次后放弃（不会每拍刷一辈子�
   await bridge.pollOnce(); // 已放弃：不再叫
   assert.equal(schedule.calls.length, callsAfterThree);
   assert.equal(bridge.status().wakes, 0);
-  assert.match(logs.join("\n"), /放弃这条/);
+  assert.match(logs.join("\n"), /走直连兜底|放弃这条/);
   assert.match(logs.join("\n"), /3 次/);
 });
 
@@ -230,6 +230,6 @@ test("启动日志写明轮询间隔、叫醒超时、看门狗", async () => {
   bridge.stop();
 
   assert.match(logs[0], /11000ms/);
-  assert.match(logs[0], /叫醒超时 25s/);
+  assert.match(logs[0], /叫醒超时 (8|25)s/);
   assert.match(logs[0], /看门狗 60s/);
 });

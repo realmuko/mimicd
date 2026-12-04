@@ -1,6 +1,6 @@
 {
   "name": "mimicd",
-  "version": "0.0.1",
+  "version": "5.0.0",
   "private": true,
   "type": "module",
   "description": "拟真控制终端 · headless engine: perception → world → intent → rhythm → humanizer → actuator, with event log + replay",

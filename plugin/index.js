@@ -478,6 +478,53 @@ export function apply(ctx) {
   });
 
   registerTool(ctx, {
+    name: "wechat_plan",
+    description:
+      "像真人那样分几条发：一次给 1-3 条（可带延迟/表情），引擎按顺序发出去。想接一句再补一句、或者先说话再发表情时用它；只回一句就用 wechat_reply_pending。id 用提示词里给的那个。",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "待办 id" },
+        messages: {
+          type: "array",
+          minItems: 1,
+          maxItems: 3,
+          items: {
+            type: "object",
+            properties: {
+              text: { type: "string", description: "这一条的文字（≤60 字）" },
+              stickerMood: {
+                type: "string",
+                description: "只发表情时给：开心/无语/敷衍/惊讶/亲昵/嘲讽/委屈（可和 text 同给）",
+              },
+              afterMs: { type: "integer", description: "这条之前停多少毫秒（0-60000），第一条不用填" },
+            },
+          },
+        },
+        reason: { type: "string", description: "给日志看的一句理由" },
+        topic: { type: "string", description: "这段在聊什么（≤20字）" },
+        wantToSay: { type: "string", description: "还有想说的、这次先不说" },
+      },
+      required: ["id", "messages"],
+    },
+    output: {
+      schema: { type: "object", additionalProperties: true },
+      render: (_args, value) => text(`已交给引擎按计划发（${value?.parts ?? "?"} 条）`),
+    },
+    isConcurrencySafe: () => false,
+    async execute(args, _exec, cfg) {
+      const messages = Array.isArray(args.messages) ? args.messages : [];
+      if (messages.length === 0) throw new Error("messages 不能为空");
+      return makeEngine(cfg).plan(String(args.id), {
+        messages: messages.slice(0, 3),
+        reason: args.reason ? String(args.reason) : "",
+        topic: args.topic ? String(args.topic) : "",
+        wantToSay: args.wantToSay ? String(args.wantToSay) : "",
+      });
+    },
+  });
+
+  registerTool(ctx, {
     name: "wechat_skip_pending",
     description: "这条消息不接（聊不上/不该你说/没把握）。理由会写进引擎事件，方便以后调策略。",
     parameters: {

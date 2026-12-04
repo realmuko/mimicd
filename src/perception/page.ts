@@ -210,6 +210,32 @@ export function looksLikeStickerPanel(bmp: Bitmap): boolean {
 }
 
 /** 综合判定：活动名优先，LauncherUI 用像素分 chat / list。 */
+/**
+ * 抢焦点、按返回关不掉、会把整轮 tick 判成「不在微信」的系统浮窗。
+ *
+ * 2026-11-23 实测：华为「软件更新」com.huawei.android.hwouc 弹了一个 ty=SYSTEM_ALERT
+ * 的窗口（1080×503，贴屏幕底部），微信在后台活得好好的，但 mCurrentFocus 变成它，
+ * 页面判成 unknown，引擎一整天当「掉线」处理。按 BACK 关不掉，只能 force-stop 那个包。
+ *
+ * 只认系统更新/安装器这一类：别把普通 App 也杀了 —— 人可能在用别的东西。
+ */
+const SYSTEM_DIALOG_PKGS = [
+  "com.huawei.android.hwouc", // 华为「软件更新」
+  "com.android.packageinstaller",
+  "com.google.android.packageinstaller",
+  "com.android.packageinstaller.permission",
+];
+
+/** 从 focus 组件名里认出这类系统浮窗的包名；不是就返回 null。 */
+export function systemDialogPackage(component: string | undefined | null): string | null {
+  const c = String(component ?? "").trim();
+  if (!c) return null;
+  for (const pkg of SYSTEM_DIALOG_PKGS) {
+    if (c === pkg || c.startsWith(`${pkg}/`)) return pkg;
+  }
+  return null;
+}
+
 export function detectPage(bmp: Bitmap, focus: Focus): PageGuess {
   const byActivity = pageFromFocus(focus);
   if (byActivity) return byActivity;

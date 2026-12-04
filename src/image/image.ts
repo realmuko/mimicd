@@ -46,6 +46,68 @@ export function clampRect(bmp: Bitmap, r: Rect): Rect {
   return { x, y, w, h };
 }
 
+/**
+ * 按最大宽度等比缩小（最近邻/盒式平均各取一半，够用）。
+ *
+ * 为什么要有：视觉模型吃 1080px 的截图又慢又没必要（配置里 vlMaxWidth=720 就是为这个），
+ * 但原来的 resize 只有灰度版，彩图没得缩 —— 直接把整张 1080 图丢给 qwen3-vl，
+ * 一次要看 20 秒以上。
+ */
+export function resizeBitmap(bmp: Bitmap, maxWidth: number): Bitmap {
+  if (maxWidth <= 0 || bmp.width <= maxWidth) return bmp;
+  const scale = maxWidth / bmp.width;
+  const dw = Math.max(1, Math.round(bmp.width * scale));
+  const dh = Math.max(1, Math.round(bmp.height * scale));
+  const out = Buffer.alloc(dw * dh * 4);
+  for (let y = 0; y < dh; y++) {
+    const sy = Math.min(bmp.height - 1, Math.floor(y / scale));
+    for (let x = 0; x < dw; x++) {
+      const sx = Math.min(bmp.width - 1, Math.floor(x / scale));
+      const src = (sy * bmp.width + sx) * 4;
+      const dst = (y * dw + x) * 4;
+      out[dst] = bmp.data[src]!;
+      out[dst + 1] = bmp.data[src + 1]!;
+      out[dst + 2] = bmp.data[src + 2]!;
+      out[dst + 3] = bmp.data[src + 3]!;
+    }
+  }
+  return { width: dw, height: dh, data: out };
+}
+
+/**
+ * 找出「黑底上那张图」的范围（微信点开图片后的预览页是纯黑背景）。
+ *
+ * 为什么要它：聊天里的气泡只是缩略图（真机 354×264），点开才能看到原图。
+ * 预览页全屏显示，图居中、四周纯黑，所以拿「非黑像素的包围盒」就能把图抠出来。
+ * 返回 null 表示整屏都黑（没图/还没加载出来）。
+ */
+export function contentBounds(bmp: Bitmap, opts: { minLuma?: number; margin?: number } = {}): Rect | null {
+  const minLuma = opts.minLuma ?? 26;
+  const margin = opts.margin ?? 0;
+  let minX = bmp.width;
+  let minY = bmp.height;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < bmp.height; y++) {
+    for (let x = 0; x < bmp.width; x++) {
+      const p = (y * bmp.width + x) * 4;
+      const luma = (bmp.data[p]! + bmp.data[p + 1]! + bmp.data[p + 2]!) / 3;
+      if (luma <= minLuma) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (maxX < 0) return null;
+  const x0 = Math.max(0, minX + margin);
+  const y0 = Math.max(0, minY + margin);
+  const w = Math.min(bmp.width, maxX + 1 - margin) - x0;
+  const h = Math.min(bmp.height, maxY + 1 - margin) - y0;
+  if (w <= 0 || h <= 0) return null;
+  return { x: x0, y: y0, w, h };
+}
+
 export function crop(bmp: Bitmap, r: Rect): Bitmap {
   const rr = clampRect(bmp, r);
   const out = Buffer.alloc(rr.w * rr.h * 4);

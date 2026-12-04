@@ -177,6 +177,30 @@ export class MimicdEngine {
     return this.call("/pending/reply", { method: "POST", body: payload });
   }
 
+  /**
+   * 计划发送：一次给 1-3 条（可带延迟/表情），由引擎按顺序发。
+   * plan: { messages: [{ text?, stickerMood?, afterMs? }], reason?, topic?, wantToSay? }
+   */
+  async plan(id, plan = {}) {
+    const pendingId = String(id ?? "").trim();
+    if (!pendingId) throw new EngineError("id 不能为空");
+    const messages = Array.isArray(plan.messages) ? plan.messages : [];
+    if (messages.length === 0) throw new EngineError("plan.messages 不能为空");
+    return this.call("/pending/plan", {
+      method: "POST",
+      body: {
+        id: pendingId,
+        plan: {
+          speak: true,
+          messages,
+          ...(plan.reason ? { reason: String(plan.reason) } : {}),
+          ...(plan.topic ? { topic: String(plan.topic) } : {}),
+          ...(plan.wantToSay ? { wantToSay: String(plan.wantToSay) } : {}),
+        },
+      },
+    });
+  }
+
   async skip(id, reason = "") {
     const trimmed = String(id ?? "").trim();
     if (!trimmed) throw new EngineError("id 不能为空");

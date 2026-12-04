@@ -92,12 +92,43 @@ const SYSTEM_LIKE = /(以下为新消息|撤回|加入了群聊|邀请.*加入|�
 const UI_NOISE =
   /^(微信\s*[:：].*|\[?\d+\s*条\]?|查看更多消息|查看更早消息|回到顶部|收起|展开|以下是新消息|以下为新消息)$/;
 
+/**
+ * 昵称行常被 OCR 粘上一两个拉丁字母（真机：「德师傅 t」「德师傅 T U」）。
+ * 同一行还会在 T/t 之间来回变，于是同一个人被当成两个人 —— 把尾巴上的孤立字母去掉。
+ * 但「BX」「Z」这种本来就是名字的不动（去掉就剩空了，或者只剩一个字母）。
+ */
+export function tidySender(raw: string | undefined): string | undefined {
+  let s = String(raw ?? "").trim();
+  if (!s) return undefined;
+  for (let i = 0; i < 2; i++) {
+    const m = /^(.{2,})[\s]+[A-Za-z]{1,2}$/.exec(s);
+    if (!m) break;
+    s = m[1]!.trim();
+  }
+  return s || undefined;
+}
+
+/**
+ * 昵称行与它下面那条气泡之间允许的最大距离（px）。
+ *
+ * 超过这个距离，说明中间隔着别的消息、或者屏幕滚过一截 —— 这行昵称**已经不该是
+ * 下面那条气泡的了**。以前不做这个判断，昵称会一路挂到最后（只在遇到「我」的消息时清空），
+ * 于是 2026-11-27 真机上：她自己发的一个表情气泡上方没读到昵称，被安到了「九星噩夜」头上，
+ * 主模型就对着自己的表情回了句「行 我闭嘴」。
+ *
+ * 现在宁可留空（留给 upstream 滑屏去补，见 daemon/autochat.ts 的 sender-scrollback），
+ * 也不能把上一个人的名字按到这条消息上。
+ */
+export const SENDER_MAX_GAP_PX = 170;
+
 export function messagesFromOcr(lines: OcrLine[], opts: ReadOptions): ReadMessage[] {
   const meRatio = opts.meRatio ?? 0.55;
   const minHeight = opts.minHeight ?? 20;
   const out: ReadMessage[] = [];
   /** 群里刚读到、还没归属出去的发送者昵称 */
   let pendingSender: string | undefined;
+  /** 那行昵称的底边 y（用来判它离下面的气泡有多远） */
+  let pendingSenderBottom = Number.NEGATIVE_INFINITY;
 
   for (const line of lines) {
     const text = line.text.trim();
@@ -110,6 +141,7 @@ export function messagesFromOcr(lines: OcrLine[], opts: ReadOptions): ReadMessag
     if (line.h < 34 && line.x < opts.width * 0.25) {
       if (opts.group && !/^\d+$/.test(text) && !TIME_LIKE.test(text) && !SYSTEM_LIKE.test(text) && !UI_NOISE.test(text)) {
         pendingSender = text;
+        pendingSenderBottom = line.y + line.h;
       }
       continue;
     }
@@ -136,7 +168,13 @@ export function messagesFromOcr(lines: OcrLine[], opts: ReadOptions): ReadMessag
         body = m[2]!;
       }
     }
-    const sender = from === "other" ? senderFromPrefix ?? pendingSender : undefined;
+    // 昵称离气泡太远 = 中间隔着别的消息/滚过界，这名字已经不是它的了。
+    // 留空，交给上层「缺归属就滑屏去补」，绝不沿用上一个人的名字。
+    const nameNearby = line.y - pendingSenderBottom <= SENDER_MAX_GAP_PX;
+    if (!nameNearby) pendingSender = undefined;
+    const sender = from === "other"
+      ? tidySender(senderFromPrefix ?? (nameNearby ? pendingSender : undefined))
+      : undefined;
     out.push({ text: body, from, y: line.y, h: line.h, ...(sender ? { sender } : {}) });
     // 自己发的消息没有昵称行，别把上一个人的名字留给后面
     if (from === "me") pendingSender = undefined;
@@ -146,14 +184,27 @@ export function messagesFromOcr(lines: OcrLine[], opts: ReadOptions): ReadMessag
   return out;
 }
 
-/** 把同一侧的连续行合并成一条消息（气泡换行会被 OCR 拆成多行）。 */
+/**
+ * 把同一个气泡里被 OCR 拆成几行的文字合并回一条消息。
+ *
+ * 2026-11-23 实测（真机会话截图）：一个气泡换行后，两行的 y 间隔只有 11px，
+ * 但中间夹着**另一侧**的一行（右侧的短碎片），原来「只看上一行」的写法就被打断了 ——
+ * 于是「kimi 和 DeepSeek 帮我兜着」和「住了再找 Opus 大人」被拆成两条消息，
+ * 上模型看到的是一句断掉的话（用户说的「没头没脑」有一半是这里来的）。
+ *
+ * 现在按**侧**分别记住上一条，另一侧的行插进来也不再打断合并。
+ * 发送者不同（昵称变了）就不合并 —— 那是另一个人在说话。
+ */
 export function mergeBubbles(messages: ReadMessage[], lineGap = 34): ReadMessage[] {
   const out: ReadMessage[] = [];
+  /** 每一侧各自的上一条（同一侧的气泡可能被另一侧的行隔开） */
+  const lastBySide = new Map<ReadMessage["from"], ReadMessage>();
   for (const msg of messages) {
-    const prev = out[out.length - 1];
+    const prev = lastBySide.get(msg.from) ?? null;
     // 同一个气泡里的换行：同侧、纵向间隔小于「行距阈值」与「0.9 倍字高」中较大的那个
     const gap = prev ? msg.y - (prev.y + prev.h) : Number.POSITIVE_INFINITY;
-    if (prev && prev.from === msg.from && gap < Math.max(lineGap, prev.h * 0.9)) {
+    const sameSender = !prev?.sender || !msg.sender || prev.sender === msg.sender;
+    if (prev && sameSender && gap >= 0 && gap < Math.max(lineGap, prev.h * 0.9)) {
       prev.text = `${prev.text}${needsSpace(prev.text, msg.text) ? " " : ""}${msg.text}`;
       // 气泡换行合并，发送者要跟着走（同一气泡只可能是一个人）
       if (!prev.sender && msg.sender) prev.sender = msg.sender;
@@ -162,8 +213,11 @@ export function mergeBubbles(messages: ReadMessage[], lineGap = 34): ReadMessage
       prev.h = msg.h;
       continue;
     }
-    out.push({ ...msg });
+    const added = { ...msg };
+    out.push(added);
+    lastBySide.set(added.from, added);
   }
+  // 右侧碎片（自己那边被 OCR 切出来的一两个字）多半是引用/时间，不像一条消息
   return out;
 }
 

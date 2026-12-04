@@ -1,3 +1,7 @@
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 /**
  * 桥接：把引擎（mimicd）的「待办」变成 DSH 会话的唤醒。
  *
@@ -15,10 +19,72 @@
  *   3. #busy 看门狗：某轮超过 60s 没结束就强制复位，否则桥接看着活着其实再没动过。
  */
 
+
+function fallbackKey() {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  for (const f of [path.join(root, "data", "bailian-key.txt"), path.resolve(root, "..", "data", "bailian-key.txt")]) {
+    try { const t = readFileSync(f, "utf8").trim(); if (t.length > 20) return t; } catch {}
+  }
+  return "";
+}
+const SENSITIVE_RE = /航母|军舰|战舰|补给舰|导弹|核弹|军事|战争|开战|军队|部队|解放军|美军|日军|政治|政府|政权|主席|总统|共产党|国民党|大选|选举|新闻联播|记者|示威|游行|镇压|色情|裸|嫖|卖淫/;
+
+/** DSH 叫醒失败时的兜底：桥接自己直连模型写一句，再交给引擎发。 */
+async function fallbackReply(item) {
+  const key = fallbackKey();
+  if (!key) return null;
+  const clean = (t) => String(t ?? "")
+    .replace(/<msg>[\s\S]*?<\/msg>/g, "[卡片]")
+    .replace(/<\/?[a-z][^>]{0,200}>/gi, " ")
+    .replace(/\s+/g, " ").trim();
+  const rows = (item?.messages || []).slice(-12)
+    .map((m) => ({ who: m?.from === "me" ? "我" : m?.sender ? String(m.sender) : "对方", text: clean(m?.text) }))
+    .filter((r) => r.text && !SENSITIVE_RE.test(r.text));
+  if (rows.length === 0) return null;
+  const body = ["你在微信群里聊天，只输出你要发的那一句（短、像群友）；不想接就输出 [SKIP]。",
+    "最近的对话：", ...rows.map((r) => r.who + "：" + r.text)].join("\n");
+  const res = await fetch("https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + FALLBACK_KEY },
+    body: JSON.stringify({ model: "qwen3.6-flash", max_tokens: 300, messages: [{ role: "user", content: body }] }),
+  });
+  if (!res.ok) return null;
+  const j = await res.json();
+  const text = String(j?.choices?.[0]?.message?.content ?? "").trim();
+  if (!text || text.includes("[SKIP]")) return { skip: true };
+  const line = text.split("\n").map((x) => x.trim()).filter(Boolean).pop() ?? "";
+  return line ? { text: line.slice(0, 200) } : null;
+}
+
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** 读人设：只认 "- " 开头的行，注释不进提示词；plugin/data 和 mimicd/data 两处都看。 */
+export function loadPersonaText(chat) {
+  const names = ["人设.md", chat ? `人设.${String(chat).replace(/[\\/:*?"<>|]/g, "_")}.md` : ""];
+  const dirs = [path.join(PLUGIN_ROOT, "data", "style"), path.resolve(PLUGIN_ROOT, "..", "data", "style")];
+  const out = [];
+  for (const dir of dirs) {
+    for (const f of names) {
+      if (!f) continue;
+      const p = path.join(dir, f);
+      if (!existsSync(p)) continue;
+      try {
+        for (const raw of readFileSync(p, "utf8").split(/\r?\n/)) {
+          const line = raw.trim();
+          if (!line.startsWith("- ")) continue;
+          const body = line.slice(2).trim();
+          if (body && !out.includes(body)) out.push(body);
+        }
+      } catch {}
+    }
+  }
+  return out.slice(0, 20).join("\n");
+}
+
 const WAKE_MAX_ATTEMPTS = 3;
 
 /** 叫醒（schedule.create）最长等多久：超时算这次失败，走重试计数。 */
-const WAKE_TIMEOUT_MS = 25000;
+const WAKE_TIMEOUT_MS = 8000;
 
 /** 一轮轮询最多允许多久：超过就当它卡死，强制复位 #busy 并记日志。 */
 const POLL_STALL_MS = 60000;
@@ -58,13 +124,29 @@ export function formatPendingPrompt(item, moods = null) {
   // 上下文隔离：同一个 DSH 会话可能同时接几个群的消息（或者你带着上一个群的记忆），
   // 不写死这条，主模型很容易把别处的话题带进来（2026-11-18 用户明确要求不串话题）。
   lines.push("这条只属于上面这个会话：别把别的群/私聊里的事带进来，也别在这里提别处的聊天内容。");
+  const persona = loadPersonaText(item?.chat);
+  if (persona) {
+    lines.push("");
+    lines.push("## 你的人设（确定的，别猜）");
+    for (const row of persona.split("\n")) lines.push(`  ${row}`);
+  }
+  if (typeof item?.styleLearn === "string" && item.styleLearn.trim()) {
+    lines.push("");
+    lines.push("## 这个群真实的接话（学口气、长度、用词，别照抄内容）");
+    for (const row of item.styleLearn.trim().split("\n")) lines.push(row ? `  ${row}` : "");
+  }
+  if (Array.isArray(item?.slang) && item.slang.length > 0) {
+    lines.push("");
+    lines.push(`## 这个群最近常这么说（可以顺手用，别每条都硬塞）：${item.slang.slice(0, 8).join(" / ")}`);
+  }
+  lines.push("");
   lines.push(
     item?.kind === "group"
       ? "最近的对话（「我」是你；其他人名字就是发这句话的人，接话时可以对上人）："
       : "最近的对话（「我」是你，「对方」是聊天对象）：",
   );
   for (const m of (item?.messages || []).slice(-8)) {
-    const who = m?.from === "me" ? "我" : m?.sender ? String(m.sender) : "对方";
+    const who = m?.from === "me" ? (m?.self === false ? "主人" : "我") : m?.sender ? String(m.sender) : "对方";
     lines.push(`  ${who}：${m?.text ?? ""}`);
   }
 
@@ -74,6 +156,13 @@ export function formatPendingPrompt(item, moods = null) {
       "这是群聊，不用等 @：有自然的接话口就接（玩梗、吐槽、附和、发个表情都算）；只有完全插不上、或者会打断别人正事时才跳过。",
     );
     lines.push("别人说的话不一定是在问你；拿不准就少说一句，别硬刷存在感。");
+    lines.push("**但也别反过来一直不吭声**：群里有话头、你有半句能接就接；说错一句比整晚当哑巴正常。");
+    lines.push("别把「这话题我不接 / 都是聊过的老内容」当默认理由——先看有没有能接的半句，真没有才跳过。");
+    lines.push("标「主人」的是账号本人打的字，不是你：别把主人的经历/操作算到你头上，也别评价你没做过的事。");
+    lines.push("群友有昵称就按昵称说话，别张冠李戴。");
+    lines.push("大多数时候你是在**反应**（笑、骂、惊讶、自嘲、追问），不是在点评：别分析、别总结、别下结论。");
+    lines.push("不懂就先搜：拿不准的东西用 wechat_web_search 搜一下再决定接不接；搜不到就问一句或者不说，别装懂。");
+    lines.push("别每句都用同一个开头（笑死/啊这/不是/确实），十句里最多一次。");
     lines.push(
       "带表情：只要这句是轻松、吐槽、玩梗、起哄、被逗笑之类，**默认就一起给 stickerMood**；" +
         "引擎自己按概率和冷却决定真发不发（给多了不会刷屏），所以不用省。只有正经安排事情、说正事才只发文字。",
@@ -113,6 +202,8 @@ export function formatPendingPrompt(item, moods = null) {
       `  {"id":"${item?.id ?? ""}","text":"这句说完就完了"}`,
       "只回一个表情（被逗笑、无语、懒得打字）：",
       `  {"id":"${item?.id ?? ""}","stickerMood":"嘲讽"}`,
+      "想分几条发（接一句再补一句、先说话再补表情）就用 wechat_plan，最多 3 条，可带 afterMs 停顿：",
+      `  {"id":"${item?.id ?? ""}","messages":[{"text":"先说一句"},{"text":"再补一句","afterMs":1800},{"stickerMood":"无语","afterMs":900}]}`,
       "不确定库里有没有合适的情绪，就先调 wechat_stickers 看一眼。",
       "不想回就调用 wechat_skip_pending：",
       `  {"id":"${item?.id ?? ""}","reason":"为什么不回"}`,
@@ -176,6 +267,7 @@ export class PendingBridge {
   #seen = new Set();
   /** 叫醒失败次数：id -> 次数 */
   #attempts = new Map();
+  #staleSkips = new Set();
   #timer = null;
   #busy = false;
   /** #busy 是什么时候置上的：看门狗靠它判断这一轮是不是已经卡死 */
@@ -303,6 +395,8 @@ export class PendingBridge {
 
   /** 一轮：取待办 → 对新的逐个唤醒 → 清掉已经消失的 id。 */
   async pollOnce() {
+    const hb = (m) => { try { appendFileSync(path.join(PLUGIN_ROOT, "..", "data", "bridge-hb.log"), new Date().toISOString() + " " + m + "\n"); } catch {} };
+    hb("poll");
     if (this.#busy) return 0;
     this.#busy = true;
     this.#busySince = Date.now();
@@ -315,13 +409,30 @@ export class PendingBridge {
       this.#lastPollAt = Date.now();
       this.#lastError = "";
 
-      const fresh = pickNewItems(this.#seen, items);
+      // 积压门：DSH 挂掉期间攒下的待办，恢复后不要一次全补发（2026-12-03 用户：一下子发好多）。
+      const STALE_MS = 3 * 60_000;
+      for (const item of items) {
+        const t = Number(item.createdAt);
+        if (!Number.isFinite(t) || Date.now() - t <= STALE_MS) continue;
+        if (this.#seen.has(item.id) || this.#staleSkips.has(item.id)) continue;
+        this.#staleSkips.add(item.id);
+        this.#seen.add(item.id);
+        try {
+          await this.#engine.skip(item.id, "积压太旧，不补发");
+          this.#log(`待办 ${String(item.id).slice(0, 8)} 已积压 ${Math.round((Date.now() - t) / 60000)} 分钟，跳过「${item.chat}」`);
+        } catch {}
+      }
+      const fresh = pickNewItems(this.#seen, items).filter((item) => {
+        const t = Number(item.createdAt);
+        return !Number.isFinite(t) || Date.now() - t <= STALE_MS;
+      });
       let woke = 0;
 
       for (const item of fresh) {
         if (this.#stopped) break;
         try {
-          await this.wake(item);
+          hb("wake " + item.chat);
+          try { await this.wake(item); hb("wake ok"); } catch (e) { hb("wake err " + String(e?.message || e)); throw e; }
           this.#seen.add(item.id);
           this.#attempts.delete(item.id);
           this.#wakes++;
@@ -341,7 +452,18 @@ export class PendingBridge {
           if (n >= WAKE_MAX_ATTEMPTS) {
             this.#seen.add(item.id);
             this.#attempts.delete(item.id);
-            this.#log(`叫醒失败 ${n} 次，放弃这条「${item.chat}」（${String(item.id).slice(0, 8)}）：${reason}`);
+            this.#log(`叫醒失败 ${n} 次，走直连兜底「${item.chat}」（${String(item.id).slice(0, 8)}）：${reason}`);
+            try {
+              const out = await fallbackReply(item);
+              if (out && out.text) {
+                await fetch("http://127.0.0.1:65480/pending/plan", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: item.id, plan: { speak: true, messages: [{ text: out.text }], reason: "DSH掉线兜底" } }) });
+                this.#log(`兜底已发「${item.chat}」：${out.text.slice(0, 30)}`);
+              } else if (out && out.skip) {
+                await fetch("http://127.0.0.1:65480/pending/skip", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: item.id, reason: "兜底也判断不接" }) });
+              }
+            } catch (err) {
+              this.#log(`兜底失败：${err?.message || err}`);
+            }
           } else {
             this.#log(`叫醒失败（第 ${n}/${WAKE_MAX_ATTEMPTS} 次，下次重试）：${reason}`);
           }

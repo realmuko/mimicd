@@ -7,6 +7,8 @@
 
 import type { ChatState, SeenMessage } from "../world/state.ts";
 import { mentionsMe } from "../monitor/chat.ts";
+import { scoreAttention, type AttentionConfig, type AttentionResult } from "./attention.ts";
+import { debounceWait, type DebounceMode } from "./debounce.ts";
 
 export interface PolicyConfig {
   /** 只理这些会话；空数组表示不限 */
@@ -17,6 +19,8 @@ export interface PolicyConfig {
   minGapMs: number;
   /** 每小时最多主动回复几条 */
   maxPerHour: number;
+  /** 自己刚说完后，非点名消息先静默多久（毫秒；0=关） */
+  quietAfterOwnMs?: number;
   /** 只回对方说的话（自己刚发过就不接） */
   requireOtherSide: boolean;
   /** 单条回复最长字符数 */
@@ -35,6 +39,16 @@ export interface PolicyConfig {
   maxMergeWaitMs: number;
   /** 我自己的昵称（用于识别 @） */
   selfNames: string[];
+  /**
+   * 注意力（v4.1）：没被点名的群聊先由引擎筛一遍，预算用完就歇几轮。
+   * 默认关闭 —— 打开前后行为要有明确开关，V3/V4 都是。
+   */
+  attention?: AttentionConfig;
+  /**
+   * 防抖（v4.1）：off / fast / natural / steady。
+   * 配了就用这套四档计时，替掉下面的 mergeWindowMs；没配就走老逻辑（向后兼容）。
+   */
+  debounce?: { mode?: DebounceMode };
 }
 
 export const DEFAULT_POLICY: PolicyConfig = {
@@ -42,6 +56,7 @@ export const DEFAULT_POLICY: PolicyConfig = {
   quietHours: [23, 8],
   minGapMs: 5 * 60 * 1000,
   maxPerHour: 6,
+  quietAfterOwnMs: 0,
   requireOtherSide: true,
   maxReplyChars: 200,
   // 用户 2026-11-18 明确要求：群聊不再强制靠 @ 开启/维持会话，没 @ 也要自己看着回。
@@ -50,6 +65,7 @@ export const DEFAULT_POLICY: PolicyConfig = {
   mergeWindowMs: 6000,
   maxMergeWaitMs: 18_000,
   selfNames: [],
+  attention: { enabled: false, talkValue: 1, decay: 1 / 16 },
 };
 
 export interface Decision {
@@ -57,6 +73,12 @@ export interface Decision {
   reason: string;
   /** 群聊里没 @、但按 judge 策略放行，让主模型决定说不说 */
   needsJudgment?: boolean;
+  /** 这一轮是因为「注意力预算用完」才不看的：调用方要把它记回去（recoverBudget） */
+  attentionSkip?: boolean;
+  /** 注意力判定明细（进事件流，方便解释「她为什么没理」） */
+  attention?: AttentionResult;
+  /** 这一批里有直接点我名（@/引用/名字）——桥接提示词要它至少给一个回合 */
+  directed?: boolean;
 }
 
 export interface DecideInput {
@@ -137,7 +159,9 @@ export function decide(input: DecideInput): Decision {
 
   if (cfg.requireOtherSide) {
     const last = pending[pending.length - 1]!;
-    if (last.from === "me") return reject("最后一条是我自己发的");
+    // 被 @ 了就不看"最后一条是不是我"：群里先 @ 再补一句、或者我的消息在上一条，
+    // 都不该把这一次点名吞掉（2026-12-01 真机：有人说 @阿鱼 收录一下，被这句拒了）。
+    if (last.from === "me" && !mentioned) return reject("最后一条是我自己发的");
     if (!pending.some((m) => m.from === "other")) {
       return reject("这轮没有对方的新消息");
     }
@@ -147,13 +171,24 @@ export function decide(input: DecideInput): Decision {
     return reject("这条已经回过了");
   }
 
-  if (chat.cooldownUntil > now) {
+  // 被点名（@/引用/叫名字）不受冷却限制：点名就是必须给个回合。
+  if (!mentioned && chat.cooldownUntil > now) {
     return reject(`会话冷却到 ${new Date(chat.cooldownUntil).toISOString()}`);
   }
 
   const lastReply = chat.replies[chat.replies.length - 1] ?? 0;
-  if (now - lastReply < cfg.minGapMs) {
+  if (!mentioned && now - lastReply < cfg.minGapMs) {
     return reject(`距上次回复不足 ${Math.round(cfg.minGapMs / 60000)} 分钟`);
+  }
+
+  // 刚说完先闭嘴：不是被点名时，自己上一条发出后的几分钟内不接，
+  // 否则每句都接会变成一问一答的乒乓（2026-12-04 用户：「一句一句接话，频率太高」）。
+  const quietAfter = cfg.quietAfterOwnMs ?? 0;
+  if (quietAfter > 0 && !mentioned) {
+    const own = (chat.ownReplies ?? []).filter((r) => now - r.at >= 0 && now - r.at < quietAfter);
+    if (own.length > 0) {
+      return reject(`刚说完，先等他们接（静默 ${Math.round(quietAfter / 60000)} 分钟）`);
+    }
   }
 
   const hourAgo = now - 60 * 60 * 1000;
@@ -162,17 +197,56 @@ export function decide(input: DecideInput): Decision {
     return reject(`这一小时已回 ${recent} 条，到上限`);
   }
 
-  // T4 合并窗口：真人会把一句话拆几条发，刚看到的最新一条还很「新」时先等等，
-  // 让下一拍把这一波看全再一起回（旧插件 mergeWindowSec 默认 6 秒）。
+  // 注意力（v4.1）：没被点名的群聊先过一遍预算。点名/引用/私聊不受影响。
+  // 放在硬闸（冷却/限频）之后、合并窗口之前：该等还是等，只是"值不值得看"先筛掉。
+  let mustWake = mentioned;
+  let attention: AttentionResult | undefined;
+  if (cfg.attention?.enabled && chat.kind !== "dm") {
+    attention = scoreAttention(
+      {
+        kind: chat.kind === "group" ? "group" : "unknown",
+        messages: pending.map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })),
+        selfNames: cfg.selfNames,
+        now,
+        ...(chat.talkBudget !== undefined ? { budget: chat.talkBudget } : {}),
+        ...(chat.talkRest !== undefined ? { rest: chat.talkRest } : {}),
+      },
+      cfg.attention,
+    );
+    if (attention.action === "skip") {
+      return { reply: false, reason: attention.reason, attentionSkip: true, attention };
+    }
+    if (attention.action === "must") mustWake = true;
+  }
+
+  // T4 防抖：真人会把一句话拆几条发，刚看到的最新一条还很「新」时先等等，
+  // 让下一拍把这一波看全再一起回。
+  //
+  // 两种模式：
+  //   - 配了 cfg.debounce.mode（v4.1）：按"安静/活跃 + 同人续发/换人 + 整批上限"计时；
+  //   - 没配：走老的单窗口 mergeWindowMs（旧插件 mergeWindowSec 默认 6 秒），保持兼容。
   //
   // 豁免三种，避免永远等下去 / 把该回的不回：
   //   - 有 @：强信号，立刻放行；群里被点名还等 6 秒没道理。
   //   - 私聊第一条：对方主动开聊，先接住（真实私聊里很少会拆句拆到需要等的程度）。
-  //   - 已经等够 maxMergeWaitMs：从最早一条待处理消息算，到点必须放行。
-  if (!mentioned && cfg.mergeWindowMs > 0) {
+  //   - 已经等够上限：从最早一条待处理消息算，到点必须放行。
+  const dmFirst = chat.kind !== "group" && (chat.replies.length ?? 0) === 0;
+  const debounceMode = cfg.debounce?.mode;
+  if (!mustWake && !dmFirst && debounceMode && debounceMode !== "off") {
+    const wait = debounceWait(
+      pending.map((m) => ({
+        from: m.from,
+        text: m.text,
+        ...(m.sender ? { sender: m.sender } : {}),
+        firstSeenAt: m.firstSeenAt,
+      })),
+      now,
+      debounceMode,
+    );
+    if (wait) return reject(`${wait.reason}，再等等`);
+  } else if (!mustWake && cfg.mergeWindowMs > 0) {
     const latestOther = [...pending].reverse().find((m) => m.from === "other");
     const earliestOther = pending.find((m) => m.from === "other");
-    const dmFirst = chat.kind !== "group" && (chat.replies.length ?? 0) === 0;
     const maxWait = Math.max(cfg.mergeWindowMs, cfg.maxMergeWaitMs || cfg.mergeWindowMs * 3);
     const waitedEnough = earliestOther ? now - earliestOther.firstSeenAt >= maxWait : false;
     if (latestOther && !dmFirst && !waitedEnough && now - latestOther.firstSeenAt < cfg.mergeWindowMs) {
@@ -185,6 +259,8 @@ export function decide(input: DecideInput): Decision {
     reply: true,
     reason: acceptReason(reason),
     ...(needsJudgment ? { needsJudgment } : {}),
+    ...(attention ? { attention } : {}),
+    ...(mentioned ? { directed: true } : {}),
   };
 }
 

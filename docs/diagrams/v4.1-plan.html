@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1720px; height: 1080px; background: #f5f6f8;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    color: #1f2329; padding: 34px 44px;
+  }
+  h1 { font-size: 32px; letter-spacing: .5px; }
+  .sub { margin-top: 8px; font-size: 14.5px; color: #6b7280; }
+  .sub b { color: #b91c1c; }
+
+  table { width: 100%; border-collapse: separate; border-spacing: 0; margin-top: 22px; background: #fff;
+          border: 1px solid #dfe3e8; border-radius: 12px; overflow: hidden; }
+  th, td { text-align: left; padding: 10px 14px; font-size: 14px; border-bottom: 1px solid #edf0f3; vertical-align: middle; }
+  th { background: #1f2329; color: #fff; font-size: 13.5px; font-weight: 700; letter-spacing: .3px; }
+  tr:last-child td { border-bottom: none; }
+  td.f { font-family: Consolas, monospace; font-size: 12.5px; color: #4b5563; }
+  td.chg { font-weight: 700; }
+  .b { display: inline-block; font-size: 12px; font-weight: 700; padding: 2px 9px; border-radius: 20px; color: #fff; white-space: nowrap; }
+  .b.on { background: #5b7c99; } .b.no { background: #cbd5e1; color: #475569; }
+  .b.keep { background: #9ca3af; } .b.excl { background: #b91c1c; }
+  .b.v4 { background: #2563eb; } .b.flag { background: #ea580c; }
+  tr.row-v4only td.chg { color: #1d4ed8; }
+  tr.row-off td { color: #9ca3af; }
+  tr.row-off td.chg { color: #9ca3af; }
+
+  .bottom { display: flex; gap: 26px; margin-top: 24px; }
+  .panel { background: #fff; border: 1px solid #dfe3e8; border-radius: 12px; padding: 16px 18px; }
+  .panel h2 { font-size: 17px; margin-bottom: 10px; }
+  .panel h2 span { font-size: 12.5px; font-weight: 400; color: #6b7280; margin-left: 8px; }
+  .graph { flex: 1.25; }
+  .side { flex: 1; display: flex; flex-direction: column; gap: 16px; }
+
+  .redlines { background: #fef2f2; border: 1.5px dashed #b91c1c; border-radius: 12px; padding: 14px 18px; }
+  .redlines h2 { color: #b91c1c; font-size: 16px; }
+  .redlines ul { margin: 8px 0 0 18px; font-size: 14px; line-height: 1.8; color: #7f1d1d; }
+  .redlines li b { color: #b91c1c; }
+
+  .order { background: #fff; border: 1px solid #dfe3e8; border-radius: 12px; padding: 14px 18px; }
+  .order h2 { font-size: 16px; }
+  .seq { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .seq .it { border: 1px solid #e5e7eb; border-radius: 8px; padding: 7px 10px; font-size: 12.5px; color: #4b5563; background: #fafafa; }
+  .seq .it b { display: block; color: #ea580c; font-size: 12px; }
+  .seq .it.v4 { border-color: #bfdbfe; background: #eff6ff; }
+  .seq .it.v4 b { color: #2563eb; }
+</style>
+</head>
+<body>
+  <h1>v4.1 改动影响矩阵与落地方式</h1>
+  <div class="sub">同一个仓库、两条分支：<b>只有「情景包 / 人物档案 / 检索」是 V4 独有</b>；策略、待办、prompt、发送是两支共用，必须按「加可选字段 + 开关 + 快照」来落。</div>
+
+  <table>
+    <thead>
+      <tr><th style="width:390px">改动</th><th style="width:470px">主要文件</th><th style="width:150px">V3 · OCR</th><th style="width:150px">V4 · PC</th><th>落法</th></tr>
+    </thead>
+    <tbody>
+      <tr class="row-v4only">
+        <td class="chg">① 情景包：时间轴 / 断点 / 引用 / 我上一句 / 谁在等</td>
+        <td class="f">src/context/pack.ts（新）<br>src/daemon/autochat.ts #tickPc</td>
+        <td><span class="b no">不生效</span></td>
+        <td><span class="b on">生效</span></td>
+        <td>只放 feat/pc-read</td>
+      </tr>
+      <tr>
+        <td class="chg">② 待办携带可选 context</td>
+        <td class="f">daemon/pending.ts · server.ts<br>plugin/lib/format.js · bridge.js</td>
+        <td><span class="b flag">读不到就旧渲染</span></td>
+        <td><span class="b on">生效</span></td>
+        <td>core；字段可选，V3 逐字不变</td>
+      </tr>
+      <tr>
+        <td class="chg">③ 三档决策 + 1/16 衰减</td>
+        <td class="f">src/policy/attention.ts（新）<br>src/world/state.ts</td>
+        <td><span class="b flag">生效 · 默认 off</span></td>
+        <td><span class="b on">生效 · 默认 on</span></td>
+        <td>core + 配置开关</td>
+      </tr>
+      <tr>
+        <td class="chg">④ 防抖四档（群聊：同人/换人/@/上限）</td>
+        <td class="f">src/policy/policy.ts</td>
+        <td><span class="b on">生效</span></td>
+        <td><span class="b on">生效</span></td>
+        <td>core；两支默认值一致</td>
+      </tr>
+      <tr>
+        <td class="chg">⑤ 人格三段 + 注入顺序（记忆贴末尾）</td>
+        <td class="f">plugin/lib/bridge.js（只改文本）</td>
+        <td><span class="b flag">只人格三段</span></td>
+        <td><span class="b on">含记忆/话题段</span></td>
+        <td>core；先加 prompt 快照测试</td>
+      </tr>
+      <tr>
+        <td class="chg">⑥ 分段 / 打字延迟 / 复读闸</td>
+        <td class="f">发送链 + bridge polish</td>
+        <td><span class="b on">生效</span></td>
+        <td><span class="b on">生效</span></td>
+        <td>core；默认参数一次定</td>
+      </tr>
+      <tr>
+        <td class="chg">⑦ 事实层 + 话题线</td>
+        <td class="f">src/memory/*（新）<br>发送后异步任务</td>
+        <td><span class="b flag">只写不读（可选）</span></td>
+        <td><span class="b on">读写</span></td>
+        <td>core + flag；V3 先关读取</td>
+      </tr>
+      <tr class="row-v4only">
+        <td class="chg">⑧ wechat_recall（按需翻旧账）</td>
+        <td class="f">plugin/index.js + 引擎 /recall</td>
+        <td><span class="b no">不生效</span></td>
+        <td><span class="b on">生效</span></td>
+        <td>先只挂 V4</td>
+      </tr>
+      <tr class="row-off">
+        <td class="chg">⑨ OCR 解析 / 稳定帧 / 页面图 / 贴纸库</td>
+        <td class="f">src/perception/* · src/stickers/*</td>
+        <td><span class="b keep">不动</span></td>
+        <td><span class="b keep">不动</span></td>
+        <td>本轮一行不改</td>
+      </tr>
+      <tr class="row-off">
+        <td class="chg">⑩ ilink / dsh-wechat 渠道（你现在这条对话）</td>
+        <td class="f">~/.dsh/profiles/desktop/node_modules/dsh-wechat</td>
+        <td><span class="b excl">范围外</span></td>
+        <td><span class="b excl">范围外</span></td>
+        <td>不读、不改、不重启</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="bottom">
+    <div class="panel graph">
+      <h2>分支怎么落<span>共用改动只写一遍，两边合入；V4 独有留在 feat/pc-read</span></h2>
+      <svg width="900" height="300" viewBox="0 0 900 300" xmlns="http://www.w3.org/2000/svg">
+        <!-- V3 line -->
+        <line x1="120" y1="64" x2="760" y2="64" stroke="#5b7c99" stroke-width="3"/>
+        <circle cx="120" cy="64" r="7" fill="#5b7c99"/>
+        <text x="120" y="40" font-size="15" font-weight="700" fill="#3f5f7d">fix/page-detection-watchdog（V3 兜底）</text>
+        <text x="134" y="88" font-size="13" fill="#6b7280" font-family="Consolas">cd2f09b</text>
+        <circle cx="700" cy="64" r="7" fill="#5b7c99"/>
+        <text x="600" y="44" font-size="13.5" fill="#3f5f7d">合入 core · 开关默认 off</text>
+
+        <!-- fork -->
+        <path d="M120 64 C 180 64, 210 150, 300 150" stroke="#ea580c" stroke-width="2.5" fill="none" stroke-dasharray="6 4"/>
+        <!-- core line -->
+        <line x1="300" y1="150" x2="600" y2="150" stroke="#ea580c" stroke-width="3"/>
+        <circle cx="300" cy="150" r="7" fill="#ea580c"/>
+        <text x="300" y="126" font-size="15" font-weight="700" fill="#b45309">core/context-v4.1：共用改动 + 开关</text>
+        <text x="314" y="174" font-size="13" fill="#6b7280">attention · 防抖 · pending 字段 · prompt · memory</text>
+
+        <!-- merge up to V3 -->
+        <path d="M600 150 C 640 150, 660 64, 700 64" stroke="#ea580c" stroke-width="2.5" fill="none"/>
+        <polygon points="700,64 688,58 688,70" fill="#ea580c"/>
+        <!-- merge down to V4 -->
+        <path d="M600 150 C 640 150, 660 246, 740 246" stroke="#0f766e" stroke-width="2.5" fill="none"/>
+        <polygon points="740,246 728,240 728,252" fill="#0f766e"/>
+
+        <!-- V4 line -->
+        <line x1="740" y1="246" x2="860" y2="246" stroke="#0f766e" stroke-width="3"/>
+        <circle cx="740" cy="246" r="7" fill="#0f766e"/>
+        <text x="600" y="282" font-size="15" font-weight="700" fill="#0b5f57">feat/pc-read（V4 开发）</text>
+        <text x="760" y="228" font-size="13" fill="#0b5f57">合入后开 V4：pack / attention on</text>
+
+        <text x="120" y="214" font-size="12.5" fill="#6b7280">规则：core 只放「两支都该有」的东西；</text>
+        <text x="120" y="234" font-size="12.5" fill="#6b7280">V3 先默认关，观察后再决定是否打开。</text>
+      </svg>
+    </div>
+
+    <div class="side">
+      <div class="redlines">
+        <h2>这次动的红线</h2>
+        <ul>
+          <li>不碰 <b>ilink（dsh-wechat 包）</b>：不读代码、不改 prompt、不重启</li>
+          <li>本次唯一会动的插件是 <b>mimicd 适配层（dsh-mimicd-wechat）</b>，只加字段消费</li>
+          <li>动共用层之前：先<b>提交 feat/pc-read 工作区</b>（V4 现在还没提交），再切 core</li>
+          <li>不碰 <b>DSH 会话调度</b>（schedule / 唤醒目标）；只走 mimicd 自己的 /pending</li>
+          <li>不碰 <b>真机发送链</b>（actuator / humanizer / injector）</li>
+          <li>老待办（没有 context）按<b>旧逻辑逐字渲染</b>，V3 行为不变</li>
+        </ul>
+      </div>
+      <div class="order">
+        <h2>顺序</h2>
+        <div class="seq">
+          <div class="it v4"><b>P0 ✅</b>情景包接线</div>
+          <div class="it"><b>P0.5</b>人格三段 + 注入顺序</div>
+          <div class="it"><b>P1</b>三档决策 + 衰减</div>
+          <div class="it"><b>P1.5</b>防抖四档</div>
+          <div class="it"><b>P2</b>事实 + 话题线</div>
+          <div class="it"><b>P2.5</b>recall 工具</div>
+          <div class="it"><b>P3</b>夜间巩固 + 面板</div>
+        </div>
+        <div style="margin-top:10px;font-size:12.5px;color:#6b7280;line-height:1.6">每步都先离线回放 + 真实库只读对比，再上真机；每步都有「关掉就回到 v4」的开关。</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

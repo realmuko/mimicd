@@ -32,6 +32,8 @@ export interface StickerEntry {
   sends: number[];
   /** 收藏成功的时间（undefined = 还没收藏） */
   collectedAt?: number;
+  /** 特征是不是「从收藏面板里取的那一版」——收到的新表情是从聊天气泡截的，面板里会对不上 */
+  panelVerified?: boolean;
 }
 
 export interface StickerIndex {
@@ -164,7 +166,12 @@ export class StickerLibrary {
 
     const wanted = mood.trim();
     const same = wanted ? all.filter((e) => e.mood === wanted || e.tags.includes(wanted)) : all;
-    const poolAll = same.length > 0 ? same : all;
+    // 只有当这张**真的收藏进微信了**，它才可能在收藏面板里被找到。库里有一堆「看到过但
+    // 没添加成功」的记录（source=received、collectedAt 为空），拿它们当目标等于每轮白扫，
+    // 最后退回当前屏那几张 —— 2026-11-23 实测：79 次挑图 79 次落空，全是这么来的。
+    const base = same.length > 0 ? same : all;
+    const collected = base.filter((e) => e.collectedAt !== undefined);
+    const poolAll = collected.length > 0 ? collected : base;
     // exclude：这些目标「在面板里找不到」，别再拿它们当目标（否则每轮白扫、最后退回同一张）
     const filtered = opts.exclude && opts.exclude.size > 0 ? poolAll.filter((e) => !opts.exclude!.has(e.id)) : poolAll;
     const pool = filtered.length > 0 ? filtered : poolAll;
@@ -184,6 +191,21 @@ export class StickerLibrary {
     const sentRecently = all.filter(isRecent);
     const distinct = ranked.find((c) => !sentRecently.some((r) => r.id !== c.id && this.isSamePicture(r, c)));
     return distinct ?? ranked[0] ?? null;
+  }
+
+  /**
+   * 把一条的特征换成「面板里认出来的那一版」。
+   *
+   * 为什么：收到的表情是从聊天气泡 crop 的（带气泡背景/缩放），收藏进面板后，
+   * 再拿它去面板里找，直方图常常差一点点（<0.93）、dHash 漂 40+ 位，于是永远 found:false，
+   * 只能退回当前屏那几张旧的（2026-12-02 用户：收了一堆新表情从来不发）。
+   */
+  reanchor(id: string, hist: number[], dhash: string): void {
+    const e = this.#entries.get(id);
+    if (!e) return;
+    e.hist = hist;
+    e.dhash = dhash;
+    e.panelVerified = true;
   }
 
   markSent(entry: StickerEntry, at = Date.now()): void {

@@ -26,6 +26,8 @@ export const OPS = [
   "act.tap_sticker_slot",
   "act.clear_input",
   "act.send_current_text",
+  // 连续发几条短句（一条太长就拆成几条，见 src/text/split.ts）
+  "act.send_texts",
   "act.open_sticker_panel",
   "act.tap_sticker_mood",
   "act.collect_sticker",

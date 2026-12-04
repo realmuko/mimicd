@@ -18,3 +18,9 @@ android/probe/debug.keystore
 # 每台机器各自维护的本机配置（含会话 id / 本机路径），不入库
 plugin/wechat-mimicd.config.json
 plugin/*.bak*
+
+# 第三方工具与产物（PC 取密钥 hunter 等），本机安装，不入库
+.vendor/
+
+# 本机备份/临时文件（名字里常带时间戳与本机路径）
+*.bak-*
