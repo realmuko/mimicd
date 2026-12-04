@@ -477,7 +477,8 @@ export function apply(ctx) {
     },
   });
 
-  registerTool(ctx, {
+  // 临时停用：DeepSeek 对该 schema 报 400 INVALID_REQUEST（2026-12-04 排查中）
+  if (false) registerTool(ctx, {
     name: "wechat_plan",
     description:
       "像真人那样分几条发：一次给 1-3 条（可带延迟/表情），引擎按顺序发出去。想接一句再补一句、或者先说话再发表情时用它；只回一句就用 wechat_reply_pending。id 用提示词里给的那个。",
