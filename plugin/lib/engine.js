@@ -216,6 +216,35 @@ export class MimicdEngine {
     return this.call("/say", { method: "POST", body: payload });
   }
 
+  async readImage(chat, { which, localId, hash, at } = {}) {
+    return this.call("/observe/image", {
+      method: "POST",
+      body: {
+        chat: String(chat ?? "").trim(),
+        ...(which ? { which: Number(which) } : {}),
+        ...(localId ? { localId: Number(localId) } : {}),
+        ...(hash ? { hash: String(hash) } : {}),
+        ...(at ? { at: Number(at) } : {}),
+      },
+    });
+  }
+
+  async memoryOf(chat) {
+    return this.call(`/memory?chat=${encodeURIComponent(String(chat ?? ""))}`);
+  }
+
+  async recall(chat, query) {
+    return this.call("/recall", { method: "POST", body: { chat: String(chat ?? ""), query: String(query ?? "") } });
+  }
+
+  async opportunities() {
+    return this.call("/opportunities");
+  }
+
+  async noteMemory(chat, payload = {}) {
+    return this.call("/memory/note", { method: "POST", body: { chat: String(chat ?? ""), ...payload } });
+  }
+
   async readLink(chat, which) {
     const payload = { chat: String(chat ?? "").trim() };
     if (!payload.chat) throw new EngineError("chat 不能为空");
