@@ -59,6 +59,14 @@ async function fallbackReply(item) {
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 /** 读人设：只认 "- " 开头的行，注释不进提示词；plugin/data 和 mimicd/data 两处都看。 */
+/** 实录/常用语/人设里混进敏感词的行直接丢掉：DeepSeek 会 400。 */
+function dropSensitive(text) {
+  return String(text ?? "")
+    .split(/\n/)
+    .filter((row) => !SENSITIVE_RE.test(row))
+    .join("\n");
+}
+
 export function loadPersonaText(chat) {
   const names = ["人设.md", chat ? `人设.${String(chat).replace(/[\\/:*?"<>|]/g, "_")}.md` : ""];
   const dirs = [path.join(PLUGIN_ROOT, "data", "style"), path.resolve(PLUGIN_ROOT, "..", "data", "style")];
@@ -78,7 +86,7 @@ export function loadPersonaText(chat) {
       } catch {}
     }
   }
-  return out.slice(0, 20).join("\n");
+  return dropSensitive(out.slice(0, 20).join("\n"));
 }
 
 const WAKE_MAX_ATTEMPTS = 3;
@@ -130,14 +138,16 @@ export function formatPendingPrompt(item, moods = null) {
     lines.push("## 你的人设（确定的，别猜）");
     for (const row of persona.split("\n")) lines.push(`  ${row}`);
   }
-  if (typeof item?.styleLearn === "string" && item.styleLearn.trim()) {
+  const styleText = dropSensitive(item?.styleLearn ?? "").trim();
+  if (styleText) {
     lines.push("");
     lines.push("## 这个群真实的接话（学口气、长度、用词，别照抄内容）");
-    for (const row of item.styleLearn.trim().split("\n")) lines.push(row ? `  ${row}` : "");
+    for (const row of styleText.split("\n")) lines.push(row ? `  ${row}` : "");
   }
-  if (Array.isArray(item?.slang) && item.slang.length > 0) {
+  const slangText = (Array.isArray(item?.slang) ? item.slang : []).filter((w) => !SENSITIVE_RE.test(String(w))).slice(0, 8);
+  if (slangText.length > 0) {
     lines.push("");
-    lines.push(`## 这个群最近常这么说（可以顺手用，别每条都硬塞）：${item.slang.slice(0, 8).join(" / ")}`);
+    lines.push(`## 这个群最近常这么说（可以顺手用，别每条都硬塞）：${slangText.join(" / ")}`);
   }
   lines.push("");
   lines.push(
