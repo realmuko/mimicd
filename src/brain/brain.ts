@@ -45,6 +45,8 @@ export interface BrainContext {
   directed?: boolean;
   /** v5：从群里真实素材检索出来的「接话实录 + 画像」 */
   styleLearn?: string;
+  /** 引擎对当前话题的摘要（关键词） */
+  topicKeywords?: string[];
   /** PC 快路径：这个会话在微信缓存里的 hash（md5(会话 id)），用来定位缩略图 */
   pcHash?: string;
 }

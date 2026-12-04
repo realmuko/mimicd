@@ -51,6 +51,10 @@ export interface ChatState {
    * 120 秒的预算会把它们抵掉，等冷却解除、再进会话时微信又清了未读，就永久丢了。
    */
   unsent?: SeenMessage[];
+  /** 话题指纹：同一话题别每句都接（v5.1） */
+  topicHash?: string;
+  /** 话题关键词（给提示词看的摘要） */
+  topicKeywords?: string[];
   /** 回复那一刻屏幕上最后一条消息的 id（旧插件的 preSend：比我们发言还早的行不算新消息） */
   preReplyTailId?: string;
   /** 回复时刻：这之前就在屏幕上的行，之后被重新读到也不算新 */
