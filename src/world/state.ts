@@ -18,6 +18,8 @@ export interface SeenMessage {
   from: Side;
   /** 群聊里的发送者昵称（气泡上方那行小字）；私聊和自己的消息没有 */
   sender?: string;
+  /** 消息本身的时间（PC 库里读出来的 at；OCR 路径没有） */
+  at?: number;
   firstSeenAt: number;
   /**
    * 最近一次在屏幕上看到它的时间。去重窗口按它算，firstSeenAt 留给策略判断「新不新」。
@@ -51,6 +53,8 @@ export interface ChatState {
    * 120 秒的预算会把它们抵掉，等冷却解除、再进会话时微信又清了未读，就永久丢了。
    */
   unsent?: SeenMessage[];
+  /** 已处理到的最新消息时间（PC 读到的 at）：只认比它新的消息，历史重读不会再当新消息 */
+  watermarkAt?: number;
   /** 话题指纹：同一话题别每句都接（v5.1） */
   topicHash?: string;
   /** 话题关键词（给提示词看的摘要） */
