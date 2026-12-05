@@ -1069,7 +1069,7 @@ export class AutoChat {
       },
       80,
     );
-    const parsed = read.messages
+    let parsed = read.messages
       .filter((m) => typeof m.text === "string" && m.text.trim() !== "")
       .map((m) => ({
         text: m.text,
@@ -1077,6 +1077,7 @@ export class AutoChat {
         ...(m.sender ? { sender: m.sender } : {}),
         source: "pc" as const,
         y: m.localId,
+        ...(m.at ? { at: m.at } : {}),
       }));
     // kind 由库里的 username 后缀直接给出，比标题 OCR 可靠；world.patch 只升不降
     d.world.patch(name, { kind: summary.kind, unread: summary.unread });
@@ -1111,7 +1112,25 @@ export class AutoChat {
       if (pack.entries.length > 0) contextText = renderContextPack(pack);
     }
 
-    const fresh = d.world.ingest(name, parsed);
+    // 水位线：PC 库里本来就带时间（read.messages[].at）。只把「比上次处理过的更新」的消息当新的，
+    // 历史行被重读也不会再当新消息回（2026-12-05 用户：不该靠批次限时间，时间信息本来就有）。
+    const wm = d.world.chat(name).watermarkAt ?? 0;
+    if (wm === 0 && parsed.length > 0) {
+      // 第一次见这个会话：把水位线定在「最新一条」，只把最近 5 分钟当新的，历史行不回。
+      const initAt = Math.max(...parsed.map((m) => m.at ?? 0));
+      if (initAt > 0) {
+        d.world.patch(name, { watermarkAt: initAt });
+        d.world.save();
+        parsed = parsed.filter((m) => (m.at ?? 0) >= initAt - 5 * 60_000);
+      }
+    }
+    const incoming = wm > 0 ? parsed.filter((m) => (m.at ?? 0) > wm) : parsed;
+    const fresh = d.world.ingest(name, incoming);
+    const maxAt = Math.max(wm, ...incoming.map((m) => m.at ?? 0));
+    if (maxAt > wm) {
+      d.world.patch(name, { watermarkAt: maxAt });
+      d.world.save();
+    }
     for (const m of fresh) {
       d.eventLog?.append(
         "message.seen",
@@ -1209,20 +1228,6 @@ export class AutoChat {
     const pcMeta = new Map<string, { localId: number; at: number }>();
     for (const m of read.messages) {
       if (m.localId) pcMeta.set(`${m.from}\u0000${m.text}`, { localId: m.localId, at: m.at });
-    }
-    // 旧话门（2026-12-05）：PC 重读会把半小时前的行当新消息捞出来，模型就对着旧话题回。
-    // 只接 5 分钟内的话；被点名/引用不受限。
-    const oldCut = Date.now() - 5 * 60_000;
-    if (!decision.directed) {
-      const fresh = batchMsgs.filter((m) => {
-        const at = pcMeta.get(`${m.from}\u0000${m.text}`)?.at;
-        return !at || at >= oldCut;
-      });
-      if (fresh.length === 0) {
-        d.eventLog?.append("intent.skipped", { chat: name, reason: "翻到的都是旧话，不接", via: "pc" }, { src: "policy" });
-        return { acted: true, chat: name, replied: false, reason: "都是旧话，不接", ms: Date.now() - t0 };
-      }
-      batchMsgs = fresh;
     }
     const pcMemory = this.#recallText(
       name,
