@@ -792,7 +792,7 @@ export class AutoChat {
     // 对不上 —— 跳过时清理不掉，下个冷却又回来问同一批（真机：同一批乱码被叫醒三次）。
     const batchById = new Map<string, (typeof fresh)[number]>();
     for (const m of [...unsent, ...fresh]) batchById.set(m.id, m);
-    const batchMsgs = [...batchById.values()].sort((a, b) => a.firstSeenAt - b.firstSeenAt).slice(-12);
+    let batchMsgs = [...batchById.values()].sort((a, b) => a.firstSeenAt - b.firstSeenAt).slice(-12);
     const ocrSlang = extractSlang(
       (d.world.chat(name).seen ?? []).slice(-120).map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })),
       { minCount: 2, max: 8 },
@@ -1203,12 +1203,26 @@ export class AutoChat {
     // 6) 上下文格式与 OCR 分支一致：这一拍要处理的批次（unsent + fresh）最后 12 条
     const batchById = new Map<string, (typeof fresh)[number]>();
     for (const m of [...unsent, ...fresh]) batchById.set(m.id, m);
-    const batchMsgs = [...batchById.values()].sort((a, b) => a.firstSeenAt - b.firstSeenAt).slice(-12);
+    let batchMsgs = [...batchById.values()].sort((a, b) => a.firstSeenAt - b.firstSeenAt).slice(-12);
     // PC 快路径：批次消息本身只有文本，把 PC 读到的 localId/时间按「谁+内容」对回去，
     // 桥接就能用 localId 直接找缓存缩略图，不必走手机。
     const pcMeta = new Map<string, { localId: number; at: number }>();
     for (const m of read.messages) {
       if (m.localId) pcMeta.set(`${m.from}\u0000${m.text}`, { localId: m.localId, at: m.at });
+    }
+    // 旧话门（2026-12-05）：PC 重读会把半小时前的行当新消息捞出来，模型就对着旧话题回。
+    // 只接 5 分钟内的话；被点名/引用不受限。
+    const oldCut = Date.now() - 5 * 60_000;
+    if (!decision.directed) {
+      const fresh = batchMsgs.filter((m) => {
+        const at = pcMeta.get(`${m.from}\u0000${m.text}`)?.at;
+        return !at || at >= oldCut;
+      });
+      if (fresh.length === 0) {
+        d.eventLog?.append("intent.skipped", { chat: name, reason: "翻到的都是旧话，不接", via: "pc" }, { src: "policy" });
+        return { acted: true, chat: name, replied: false, reason: "都是旧话，不接", ms: Date.now() - t0 };
+      }
+      batchMsgs = fresh;
     }
     const pcMemory = this.#recallText(
       name,
