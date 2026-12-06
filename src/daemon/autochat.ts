@@ -29,7 +29,7 @@ import type { Actuator } from "../act/actuator.ts";
 import type { PcChatSummary, PcConfig, PcHealth, PcSource } from "../pc/types.ts";
 import { buildContextPack, renderContextPack } from "../context/pack.ts";
 import { createHash } from "node:crypto";
-import { looksSensitive } from "../text/sensitive.ts";
+import { dropSensitive, looksSensitive } from "../text/sensitive.ts";
 import { extractSlang } from "../context/slang.ts";
 import { DEBOUNCE_PRESETS } from "../policy/debounce.ts";
 import {
@@ -793,6 +793,17 @@ export class AutoChat {
     const batchById = new Map<string, (typeof fresh)[number]>();
     for (const m of [...unsent, ...fresh]) batchById.set(m.id, m);
     let batchMsgs = [...batchById.values()].sort((a, b) => a.firstSeenAt - b.firstSeenAt).slice(-12);
+    {
+      // 屏蔽词：这些消息不送模型（DeepSeek 会 400 INVALID_REQUEST）。全被滤掉就这一轮不接。
+      const dropped = dropSensitive(batchMsgs);
+      if (dropped.dropped > 0) {
+        batchMsgs = dropped.kept;
+        d.eventLog?.append("note", { chat: name, stage: "sensitive-drop", dropped: dropped.dropped }, { src: "policy" });
+      }
+      if (batchMsgs.length === 0) {
+        return { acted: true, chat: name, replied: false, reason: "这轮都是屏蔽内容，不接", ms: Date.now() - t0 };
+      }
+    }
     const ocrSlang = extractSlang(
       (d.world.chat(name).seen ?? []).slice(-120).map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })),
       { minCount: 2, max: 8 },
@@ -813,8 +824,8 @@ export class AutoChat {
       ...(decision.directed ? { directed: true } : {}),
       messages: batchMsgs.map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })),
       ...(ocrMemory ? { memory: ocrMemory } : {}),
-      ...(d.world.chat(name).topic ? { topic: d.world.chat(name).topic } : {}),
-      ...(d.world.chat(name).wantToSay ? { wantToSay: d.world.chat(name).wantToSay } : {}),
+      ...(d.world.chat(name).topic && !looksSensitive(d.world.chat(name).topic ?? "") ? { topic: d.world.chat(name).topic } : {}),
+      ...(d.world.chat(name).wantToSay && !looksSensitive(d.world.chat(name).wantToSay ?? "") ? { wantToSay: d.world.chat(name).wantToSay } : {}),
       ...(ocrSlang.length ? { slang: ocrSlang } : {}),
     };
 
@@ -1223,6 +1234,17 @@ export class AutoChat {
     const batchById = new Map<string, (typeof fresh)[number]>();
     for (const m of [...unsent, ...fresh]) batchById.set(m.id, m);
     let batchMsgs = [...batchById.values()].sort((a, b) => a.firstSeenAt - b.firstSeenAt).slice(-12);
+    {
+      // 屏蔽词：这些消息不送模型（DeepSeek 会 400 INVALID_REQUEST）。全被滤掉就这一轮不接。
+      const dropped = dropSensitive(batchMsgs);
+      if (dropped.dropped > 0) {
+        batchMsgs = dropped.kept;
+        d.eventLog?.append("note", { chat: name, stage: "sensitive-drop", dropped: dropped.dropped }, { src: "policy" });
+      }
+      if (batchMsgs.length === 0) {
+        return { acted: true, chat: name, replied: false, reason: "这轮都是屏蔽内容，不接", ms: Date.now() - t0 };
+      }
+    }
     // PC 快路径：批次消息本身只有文本，把 PC 读到的 localId/时间按「谁+内容」对回去，
     // 桥接就能用 localId 直接找缓存缩略图，不必走手机。
     const pcMeta = new Map<string, { localId: number; at: number }>();
@@ -1231,7 +1253,7 @@ export class AutoChat {
     }
     const pcMemory = this.#recallText(
       name,
-      read.messages.map((m) => ({
+      read.messages.filter((m) => !looksSensitive(m.text)).map((m) => ({
         from: m.from,
         text: m.text,
         ...(m.sender ? { sender: m.sender } : {}),
@@ -1298,8 +1320,8 @@ export class AutoChat {
       ...(pcHash ? { pcHash } : {}),
       ...(contextText ? { context: contextText } : {}),
       ...(pcMemory ? { memory: pcMemory } : {}),
-      ...(d.world.chat(name).topic ? { topic: d.world.chat(name).topic } : {}),
-      ...(d.world.chat(name).wantToSay ? { wantToSay: d.world.chat(name).wantToSay } : {}),
+      ...(d.world.chat(name).topic && !looksSensitive(d.world.chat(name).topic ?? "") ? { topic: d.world.chat(name).topic } : {}),
+      ...(d.world.chat(name).wantToSay && !looksSensitive(d.world.chat(name).wantToSay ?? "") ? { wantToSay: d.world.chat(name).wantToSay } : {}),
       ...(slang.length ? { slang } : {}),
       ...(styleLearnText ? { styleLearn: styleLearnText } : {}),
       ...(topicDigest.keywords.length ? { topicKeywords: topicDigest.keywords } : {}),
