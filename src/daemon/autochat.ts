@@ -1300,6 +1300,28 @@ export class AutoChat {
       );
       return { acted: true, chat: name, replied: false, reason: "同一话题，先听", ms: Date.now() - t0 };
     }
+    // 冷场门（2026-12-07 用户）：大家没怎么聊的时候别硬接，不是只靠时间冷却。
+    // 依据最近 20 条的时间戳：15 分钟内别人说的话 <=2 条 = 冷场；自己占最近发言 40% 以上 = 自说自话。
+    {
+      const nowMs = Date.now();
+      const recent = read.messages.filter((m) => m.at).slice(-20);
+      const others15 = recent.filter((m) => m.from === "other" && nowMs - (m.at ?? 0) <= 15 * 60_000).length;
+      const windowed = recent.filter((m) => nowMs - (m.at ?? 0) <= 15 * 60_000);
+      const ownShare = windowed.length > 0 ? windowed.filter((m) => m.from === "me").length / windowed.length : 0;
+      const ownLastAt = (d.world.chat(name).ownReplies ?? []).at(-1)?.at ?? 0;
+      const lastMsgAt = recent.length ? Math.max(...recent.map((m) => m.at ?? 0)) : 0;
+      const activeNow = lastMsgAt > 0 && nowMs - lastMsgAt < 10 * 60_000;
+      const cold = others15 <= 2;
+      const selfTalk = ownShare >= 0.4;
+      if (!decision.directed && activeNow && ((cold && nowMs - ownLastAt < 30 * 60_000) || selfTalk)) {
+        d.eventLog?.append(
+          "intent.skipped",
+          { chat: name, stage: "quiet-group", reason: selfTalk ? "我说得太多了，先听" : "群里冷清，别硬接", via: "pc" },
+          { src: "policy" },
+        );
+        return { acted: true, chat: name, replied: false, reason: selfTalk ? "发言占比过高，先听" : "群里冷清，不硬接", ms: Date.now() - t0 };
+      }
+    }
     const ownTexts = new Set(
       (d.world.chat(name).ownReplies ?? []).slice(-80).map((r) => String(r.text ?? "").trim()),
     );
