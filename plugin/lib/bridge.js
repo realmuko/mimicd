@@ -1,6 +1,10 @@
 import { appendFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import zlib from "node:zlib";
+import os from "node:os";
 
 /**
  * 桥接：把引擎（mimicd）的「待办」变成 DSH 会话的唤醒。
@@ -272,6 +276,28 @@ export function resolveChatSession(chatSessions, chat) {
   return best?.sid ?? "";
 }
 
+const SESS_ROOT = path.join(os.homedir(), ".dsh", "sessions");
+/** 在 ~/.dsh/sessions/<workspace>/session-<id>/session.v4.jsonl.zstd 里按 id 找日志。 */
+function findSessionLog(id) {
+  try {
+    for (const ws of readdirSync(SESS_ROOT)) {
+      const f = path.join(SESS_ROOT, ws, id, "session.v4.jsonl.zstd");
+      if (existsSync(f)) return f;
+    }
+  } catch {}
+  return null;
+}
+function decodeFrames(buf) {
+  const out = [];
+  let s = 0;
+  while (s < buf.length) {
+    const i = buf.indexOf(Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), s + 4);
+    const e = i === -1 ? buf.length : i;
+    try { out.push(zlib.zstdDecompressSync(buf.subarray(s, e))); s = e; } catch { if (i === -1) break; s = i; }
+  }
+  return Buffer.concat(out).toString("utf8");
+}
+
 export class PendingBridge {
   #engine;
   #sessionId;
@@ -279,6 +305,7 @@ export class PendingBridge {
   #chatSessions = {};
   #schedule;
   #intervalMs;
+  #rotateAboveMB = 2.5;
   #wakeTimeoutMs;
   #stallMs;
   #log;
@@ -310,6 +337,7 @@ export class PendingBridge {
     chatSessions = {},
     schedule,
     intervalMs = 8000,
+    rotateAboveMB = 2.5,
     wakeTimeoutMs = WAKE_TIMEOUT_MS,
     stallMs = POLL_STALL_MS,
     log,
@@ -319,9 +347,15 @@ export class PendingBridge {
     this.#engine = engine;
     this.#sessionId = String(sessionId || "");
     this.#chatSessions = chatSessions && typeof chatSessions === "object" ? { ...chatSessions } : {};
+    // 轮换结果单独存，避免和主配置互相覆盖
+    try {
+      const ov = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, "session-overrides.json"), "utf8"));
+      if (ov && typeof ov === "object") Object.assign(this.#chatSessions, ov);
+    } catch {}
     this.#schedule = schedule || null;
     this.intervalMs = Math.max(2000, Math.min(120000, Number(intervalMs) || 8000));
     this.#intervalMs = this.intervalMs;
+    this.#rotateAboveMB = Math.max(0.2, Number(rotateAboveMB) || 2.5);
     this.#wakeTimeoutMs = Number(wakeTimeoutMs) || WAKE_TIMEOUT_MS;
     this.#stallMs = Number(stallMs) || POLL_STALL_MS;
     this.#log = typeof log === "function" ? log : () => {};
@@ -414,7 +448,46 @@ export class PendingBridge {
   }
 
   /** 一轮：取待办 → 对新的逐个唤醒 → 清掉已经消失的 id。 */
+  /** 会话太大就轮换：把当前会话头 + 最近若干拍复制成新 id，再改映射（不碰配置主体）。 */
+  async #maybeRotate() {
+    const maxBytes = (this.#rotateAboveMB || 2.5) * 1024 * 1024;
+    let changed = false;
+    for (const [chat, id] of Object.entries(this.#chatSessions)) {
+      if (!id) continue;
+      const file = findSessionLog(id);
+      if (!file) continue;
+      let st;
+      try { st = statSync(file); } catch { continue; }
+      if (st.size < maxBytes) continue;
+      let lines;
+      try { lines = decodeFrames(readFileSync(file)).split("\n").filter(Boolean); } catch { continue; }
+      const last = lines[lines.length - 1] ?? "";
+      if (!last.includes('"turn/end"')) continue; // 正在跑，下一拍再说
+      let start = Math.max(1, lines.length - 800);
+      for (let k = lines.length - 1; k >= start; k--) {
+        if (lines[k].includes('"turn/start"')) { start = k; break; }
+      }
+      const newId = "session-" + randomUUID();
+      const head = lines.slice(0, 4).map((l) => l.split(id).join(newId));
+      const tail = lines.slice(start).map((l) => l.split(id).join(newId));
+      const dir = path.join(path.dirname(path.dirname(file)), newId);
+      try {
+        mkdirSync(dir, { recursive: true });
+        const text = [...head, ...tail].join("\n") + "\n";
+        writeFileSync(path.join(dir, "session.v4.jsonl.zstd"), zlib.zstdCompressSync(Buffer.from(text, "utf8")));
+      } catch { continue; }
+      this.#chatSessions[chat] = newId;
+      changed = true;
+      this.#log(`会话轮换：${chat} → ${newId.slice(0, 14)}（${Math.round(st.size / 1024)}KB）`);
+      this.#onEvent("note", { stage: "session-rotate", chat, from: id, to: newId, size: st.size }, { src: "bridge" });
+    }
+    if (changed) {
+      try { writeFileSync(path.join(PLUGIN_ROOT, "session-overrides.json"), JSON.stringify(this.#chatSessions, null, 2), "utf8"); } catch {}
+    }
+  }
+
   async pollOnce() {
+    void this.#maybeRotate().catch(() => {});
     const hb = (m) => { try { appendFileSync(path.join(PLUGIN_ROOT, "..", "data", "bridge-hb.log"), new Date().toISOString() + " " + m + "\n"); } catch {} };
     hb("poll");
     if (this.#busy) return 0;
