@@ -132,6 +132,8 @@ export function formatPendingPrompt(item, moods = null) {
   // 上下文隔离：同一个 DSH 会话可能同时接几个群的消息（或者你带着上一个群的记忆），
   // 不写死这条，主模型很容易把别处的话题带进来（2026-11-18 用户明确要求不串话题）。
   lines.push("这条只属于上面这个会话：别把别的群/私聊里的事带进来，也别在这里提别处的聊天内容。");
+  lines.push("会话历史里可能混着别的群/从前的对话，那不是你干过的事：只按本条待办里的对话和你的真实记忆说话，别把历史里的经历当成自己的。");
+  lines.push("会话历史里可能混着别的群/从前的对话，那不是你干过的事：只按本条待办里的对话和你的真实记忆说话，别把历史里的经历当成自己的。");
   if (Array.isArray(item?.topicKeywords) && item.topicKeywords.length > 0) {
     lines.push(`引擎总结的当前话题：${item.topicKeywords.slice(0, 6).join(" / ")}`);
   }
