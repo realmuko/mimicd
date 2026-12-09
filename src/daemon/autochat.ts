@@ -831,6 +831,12 @@ export class AutoChat {
 
     if (this.#cfg.handoff) {
       if (this.#d.pendingOpen?.(name)) {
+        // 已有待办时不丢新消息：排进欠账，等那条待办结束再补（2026-12-09 @ 被吞的根因）
+        const queuedWhileOpen = d.world.queueUnsent(name, fresh.filter((m) => m.from === "other"));
+        if (queuedWhileOpen > 0) {
+          d.world.save();
+          d.eventLog?.append("note", { stage: "unsent-queued-while-open", chat: name, added: queuedWhileOpen }, { src: "handoff" });
+        }
         d.eventLog?.append("note", { chat: name, skip: "pending-already-open" }, { src: "handoff" });
         await this.#backToList();
         return { acted: true, chat: name, replied: false, reason: "同一会话已有待办，等主模型先处理", ms: Date.now() - t0 };
@@ -1351,6 +1357,11 @@ export class AutoChat {
 
     if (this.#cfg.handoff) {
       if (this.#d.pendingOpen?.(name)) {
+        const queuedWhileOpen = d.world.queueUnsent(name, fresh.filter((m) => m.from === "other"));
+        if (queuedWhileOpen > 0) {
+          d.world.save();
+          d.eventLog?.append("note", { stage: "unsent-queued-while-open", chat: name, added: queuedWhileOpen, via: "pc" }, { src: "handoff" });
+        }
         d.eventLog?.append("note", { chat: name, skip: "pending-already-open", via: "pc" }, { src: "handoff" });
         return { acted: true, chat: name, replied: false, reason: "同一会话已有待办，等主模型先处理", ms: Date.now() - t0 };
       }

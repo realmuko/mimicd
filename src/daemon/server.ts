@@ -22,6 +22,13 @@ const DEFAULT_HANDOFF_COOLDOWN_MS = 5 * 60 * 1000;
 /** 「这条不接」之后的短冷却：默认 5 分钟 */
 const DEFAULT_SKIP_COOLDOWN_MS = 5 * 60 * 1000;
 
+/** 只清「这条待办真正处理到的时间点之前」的欠账；在处理期间新进来的消息留着下一拍。 */
+function clearHandled(world: { dropUnsent(chat: string, pred: (m: { at?: number }) => boolean): number; clearUnsent(chat: string): void }, chat: string, messages: Array<{ at?: number }>) {
+  const cut = Math.max(0, ...messages.map((m) => Number(m.at ?? 0)).filter((n) => n > 0));
+  if (cut > 0) world.dropUnsent(chat, (m) => (m.at ?? 0) <= cut);
+  else world.clearUnsent(chat);
+}
+
 /** 发送必须有时限：手机卡住时不能把 DSH 的整轮 turn 挂死（2026-12-09 实测挂了 10 小时）。 */
 const SEND_TIMEOUT_MS = 180_000;
 function sendWithTimeout<T>(p: Promise<T>): Promise<T> {
@@ -367,7 +374,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
         // 回完直接清空这个会话的欠账：只删「本批出现过」的，会把没进批的旧账留到下一拍，
         // 于是同一批旧消息被反复叫醒、反复回（2026-12-04 用户：「突然开始乱回话」）。
         const owed = deps.world.peekUnsent(item.chat).length;
-        deps.world.clearUnsent(item.chat);
+        clearHandled(deps.world, item.chat, item.messages);
         deps.world.save();
         if (owed > 0) {
           deps.eventLog.append("note", { stage: "handoff-clear-unsent", chat: item.chat, cleared: owed }, { src: "handoff" });
@@ -445,7 +452,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
         const now = Date.now();
         try {
           deps.world.patch(item.chat, { cooldownUntil: now + (deps.skipCooldownMs ?? DEFAULT_SKIP_COOLDOWN_MS) });
-          deps.world.clearUnsent(item.chat);
+          clearHandled(deps.world, item.chat, item.messages);
           deps.world.save();
         } catch (err) {
           deps.eventLog.append("note", { stage: "plan-skip-writeback", chat: item.chat, error: (err as Error).message }, { src: "handoff" });
@@ -497,7 +504,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
           ...(plan.topic ? { topic: plan.topic } : {}),
           wantToSay: plan.wantToSay,
         });
-        deps.world.clearUnsent(item.chat);
+        clearHandled(deps.world, item.chat, item.messages);
         deps.world.save();
       } catch (err) {
         deps.eventLog.append("note", { stage: "plan-writeback", chat: item.chat, error: (err as Error).message }, { src: "handoff" });
