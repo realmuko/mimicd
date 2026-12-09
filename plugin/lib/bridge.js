@@ -461,14 +461,17 @@ export class PendingBridge {
       if (st.size < maxBytes) continue;
       let lines;
       try { lines = decodeFrames(readFileSync(file)).split("\n").filter(Boolean); } catch { continue; }
-      const last = lines[lines.length - 1] ?? "";
-      if (!last.includes('"turn/end"')) continue; // 正在跑，下一拍再说
+      // 空闲判定：最后一次 turn/start 之后已经有 turn/end（尾部可能还有投递记录）
+      const lastStart = lines.map((l) => l.includes('"turn/start"')).lastIndexOf(true);
+      const lastEnd = lines.map((l) => l.includes('"turn/end"')).lastIndexOf(true);
+      if (lastEnd <= lastStart) continue; // 正在跑，下一拍再说
       let start = Math.max(1, lines.length - 800);
       for (let k = lines.length - 1; k >= start; k--) {
         if (lines[k].includes('"turn/start"')) { start = k; break; }
       }
       const newId = "session-" + randomUUID();
-      const head = lines.slice(0, 4).map((l) => l.split(id).join(newId));
+      // 头要留够：只留 4 行 DSH 会当坏会话不加载（2026-12-09 实测）；保留前 300 行结构
+      const head = lines.slice(0, 300).map((l) => l.split(id).join(newId));
       const tail = lines.slice(start).map((l) => l.split(id).join(newId));
       const dir = path.join(path.dirname(path.dirname(file)), newId);
       try {

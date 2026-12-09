@@ -22,6 +22,15 @@ const DEFAULT_HANDOFF_COOLDOWN_MS = 5 * 60 * 1000;
 /** 「这条不接」之后的短冷却：默认 5 分钟 */
 const DEFAULT_SKIP_COOLDOWN_MS = 5 * 60 * 1000;
 
+/** 发送必须有时限：手机卡住时不能把 DSH 的整轮 turn 挂死（2026-12-09 实测挂了 10 小时）。 */
+const SEND_TIMEOUT_MS = 180_000;
+function sendWithTimeout<T>(p: Promise<T>): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error("发送超时（180s），这一拍先放弃")), SEND_TIMEOUT_MS)),
+  ]);
+}
+
 export interface DaemonState {
   paused: boolean;
   dryRun: boolean;
@@ -315,7 +324,14 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
         ...(text ? { text } : {}),
         ...(stickerMood !== undefined ? { stickerMood } : {}),
       };
-      const result = await deps.sendReply(item.chat, kind);
+      let result;
+      try {
+        result = await sendWithTimeout(deps.sendReply(item.chat, kind));
+      } catch (err) {
+        deps.pending.release(id);
+        deps.eventLog.append("note", { stage: "send-timeout", chat: item.chat, error: (err as Error).message }, { src: "handoff" });
+        return send(504, { ok: false, error: (err as Error).message });
+      }
       // 文字已经发出去了 → 这次交接就算成功，绝不能 release 待办。
       // 回归（2026-11-20 / 11-21）：主模型给了「文字 + 表情」，文字发成功、表情那步失败，
       // sendReply 返回 ok:false + textSent:true；旧代码在这里 release，待办退回队列 →
@@ -446,7 +462,14 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
           ...(m.text ? { text: m.text } : {}),
           ...(m.stickerMood ? { stickerMood: m.stickerMood } : {}),
         };
-        const result = await deps.sendReply(item.chat, kind);
+        let result;
+      try {
+        result = await sendWithTimeout(deps.sendReply(item.chat, kind));
+      } catch (err) {
+        deps.pending.release(id);
+        deps.eventLog.append("note", { stage: "send-timeout", chat: item.chat, error: (err as Error).message }, { src: "handoff" });
+        return send(504, { ok: false, error: (err as Error).message });
+      }
         const wentOut = result.ok || result.textSent === true;
         if (!wentOut) {
           if (sent.length === 0) {
