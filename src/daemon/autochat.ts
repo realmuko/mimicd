@@ -1292,10 +1292,13 @@ export class AutoChat {
     );
     const chatNow = d.world.chat(name);
     const lastOwnAt = (chatNow.ownReplies ?? []).at(-1)?.at ?? 0;
+    const prevKeywords = chatNow.topicKeywords ?? [];
+    const overlap = topicDigest.keywords.filter((k) => prevKeywords.includes(k)).length;
+    const sameTopic = chatNow.topicHash === topicDigest.hash || overlap >= 2;
     if (
       chatNow.kind === "group" &&
       !decision.directed &&
-      chatNow.topicHash === topicDigest.hash &&
+      sameTopic &&
       lastOwnAt > 0 &&
       Date.now() - lastOwnAt < 8 * 60_000
     ) {
