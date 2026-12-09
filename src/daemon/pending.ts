@@ -15,7 +15,7 @@ export interface PendingItem {
   chat: string;
   kind: "group" | "dm" | "unknown";
   /** 群聊里每条消息带上发送者昵称，主模型才知道是群里哪个人说的 */
-  messages: Array<{ from: string; text: string; sender?: string; self?: boolean }>;
+  messages: Array<{ from: string; text: string; sender?: string; self?: boolean; at?: number }>;
   createdAt: number;
   /** 过期时间：太久没回就别回了，避免翻旧账 */
   expiresAt: number;
@@ -76,6 +76,7 @@ export class PendingQueue {
         text: m.text,
         ...(m.sender ? { sender: m.sender } : {}),
         ...(m.self !== undefined ? { self: m.self } : {}),
+        ...(typeof (m as { at?: number }).at === "number" ? { at: (m as { at?: number }).at } : {}),
       })),
       needsJudgment: ctx.needsJudgment,
       ...(ctx.context ? { context: ctx.context } : {}),

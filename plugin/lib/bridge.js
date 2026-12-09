@@ -490,7 +490,8 @@ export class PendingBridge {
   }
 
   async pollOnce() {
-    void this.#maybeRotate().catch(() => {});
+    // 轮换暂时停用：克隆出来的会话 DSH 不认（2026-12-09 实测两例都不唤醒）
+    // void this.#maybeRotate().catch(() => {});
     const hb = (m) => { try { appendFileSync(path.join(PLUGIN_ROOT, "..", "data", "bridge-hb.log"), new Date().toISOString() + " " + m + "\n"); } catch {} };
     hb("poll");
     if (this.#busy) return 0;
@@ -549,16 +550,26 @@ export class PendingBridge {
             this.#seen.add(item.id);
             this.#attempts.delete(item.id);
             this.#log(`叫醒失败 ${n} 次，走直连兜底「${item.chat}」（${String(item.id).slice(0, 8)}）：${reason}`);
+            let settled = false;
             try {
               const out = await fallbackReply(item);
               if (out && out.text) {
                 await fetch("http://127.0.0.1:65480/pending/plan", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: item.id, plan: { speak: true, messages: [{ text: out.text }], reason: "DSH掉线兜底" } }) });
+                settled = true;
                 this.#log(`兜底已发「${item.chat}」：${out.text.slice(0, 30)}`);
               } else if (out && out.skip) {
                 await fetch("http://127.0.0.1:65480/pending/skip", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: item.id, reason: "兜底也判断不接" }) });
+                settled = true;
               }
             } catch (err) {
               this.#log(`兜底失败：${err?.message || err}`);
+            }
+            if (!settled) {
+              // 兜底也没兜住：必须把待办关掉，否则它永远占着 pendingOpen，后面所有消息都被它堵死
+              try {
+                await fetch("http://127.0.0.1:65480/pending/skip", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: item.id, reason: "唤醒失败且兜底无效，放弃这一条" }) });
+                this.#log(`待办 ${String(item.id).slice(0, 8)} 已强制关闭（放弃这一条）`);
+              } catch {}
             }
           } else {
             this.#log(`叫醒失败（第 ${n}/${WAKE_MAX_ATTEMPTS} 次，下次重试）：${reason}`);
