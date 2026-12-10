@@ -40,7 +40,7 @@ import {
   type StylePair,
   type StyleProfile,
 } from "../context/style-learn.ts";
-import { summarizeTopic } from "../context/topic.ts";
+import { looksFactual, summarizeTopic } from "../context/topic.ts";
 import { MemoryStore, recallMemory } from "../memory/store.ts";
 import { RuleExtractor } from "../memory/extract.ts";
 import { dreamAll } from "../memory/dream.ts";
@@ -817,10 +817,13 @@ export class AutoChat {
         at: m.lastSeenAt ?? m.firstSeenAt,
       })),
     );
+    const latestOtherText = [...batchMsgs].reverse().find((m) => m.from === "other")?.text ?? "";
+    const needSearch = looksFactual(latestOtherText);
     const brainCtx: BrainContext = {
       chat: name,
       kind: d.world.chat(name).kind,
       needsJudgment: decision.needsJudgment,
+      ...(needSearch ? { needSearch: true } : {}),
       ...(decision.directed ? { directed: true } : {}),
       messages: batchMsgs.map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })),
       ...(ocrMemory ? { memory: ocrMemory } : {}),

@@ -47,6 +47,8 @@ export interface BrainContext {
   styleLearn?: string;
   /** 引擎对当前话题的摘要（关键词） */
   topicKeywords?: string[];
+  /** 这条像在问具体事实，桥接会先联网查一轮 */
+  needSearch?: boolean;
   /** PC 快路径：这个会话在微信缓存里的 hash（md5(会话 id)），用来定位缩略图 */
   pcHash?: string;
 }

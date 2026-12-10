@@ -61,3 +61,16 @@ export function summarizeTopic(messages: TopicMessage[], k = 8): TopicDigest {
   const hash = hashOf(keywords.slice(0, 6).sort().join("|"));
   return { keywords, hash };
 }
+
+/**
+ * 这条像是在问「具体事物」吗（新闻/版本/价格/研究/事件…）？
+ * 用来提示桥接先联网查一下再回答，减少信口开河（2026-12-10 用户要求）。
+ */
+const FACTUAL_RE =
+  /(是什么|什么(东西|玩意|情况|梗)|怎么(样|办|回事|弄)|为什么|为啥|多少(钱|人|次|个)|哪(个|里|家|年|部)|是不是|真的(吗|假的)|有没有|谁知道|查(一下|查)|搜(一下|搜)|求(问|证)|更新(了|内容)|新(版本|补丁)|版本|补丁|发布(会|时间)?|发售|上映|价格|多少钱|新闻|消息|研究|论文|数据|资料)/;
+
+export function looksFactual(text: string): boolean {
+  const t = String(text ?? "").trim();
+  if (t.length < 4) return false;
+  return FACTUAL_RE.test(t);
+}
