@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { formatHits, webSearch } from "./search.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import zlib from "node:zlib";
@@ -191,6 +192,13 @@ export function formatPendingPrompt(item, moods = null) {
       "带表情：只要这句是轻松、吐槽、玩梗、起哄、被逗笑之类，**默认就一起给 stickerMood**；" +
         "引擎自己按概率和冷却决定真发不发（给多了不会刷屏），所以不用省。只有正经安排事情、说正事才只发文字。",
     );
+  }
+
+  if (item?.needSearch) {
+    lines.push("");
+    lines.push("## 联网资料（刚搜的）");
+    lines.push(item.webNote ? String(item.webNote).slice(0, 1200) : "（没搜到相关结果）");
+    lines.push("回答涉及具体事实时**以这段资料为准**；资料里没有的细节不要编，直说「没查到/不确定」。");
   }
 
   if (item?.needsJudgment) {
@@ -412,6 +420,17 @@ export class PendingBridge {
     const targetSession = this.sessionFor(item?.chat);
     if (!targetSession) {
       throw new Error("没有配置唤醒会话（设置页里选默认会话，或给这个群指定专属会话）");
+    }
+
+    // 具体事物先联网查一轮，把结果塞进 prompt（模型可以不搜就编，这里直接给它资料）
+    if (item?.needSearch) {
+      const q = [...(item.messages || [])].reverse().find((m) => m.from === "other")?.text ?? "";
+      try {
+        const r = await withTimeout(webSearch(String(q).slice(0, 120), { count: 4 }), 6000, "搜索超时");
+        item.webNote = r?.ok ? `来源：${r.engine}\n${formatHits(r.hits, r.engine)}` : "";
+      } catch {
+        item.webNote = "";
+      }
     }
 
     let moods = null;
