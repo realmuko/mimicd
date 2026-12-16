@@ -261,3 +261,4 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - 辅助改动：helper 的 `click` 在弹窗抢走前台时仍可点（例如表情面板是独立 popup）；`scroll` 支持负数（向下回到底部）；`sent-verify` 增加 `outgoingStickerAfter` / `verifySticker`。
 - 19:28 加了收藏面板翻页（每屏 25 格，最多扫 6 屏）：找不到情绪就用滚轮在面板内向下滚 3 格（`ui.scroll(...,-3)`，helper 的 `scroll` 现在也允许 popup 抢走前台），每次滚动后截图重新走同一套 5×5 网格匹配；截图和上一屏完全相同（到底了）就提前停。真机用首屏没有的情绪「委屈」测：screen 0/1 `chosen:null`，screen 2 `chosen:a788bd…` score 0.985 → `pc-db-verify.sticker-sent {localId:22709, attempt:1}` → `pc-sticker.sent`。点完格子面板自动关闭。
 - 19:31 **daemon 层整合实测**（`/say`，测试私聊，`text + stickerMood=无语`）：`pc-send.attempt` → 切会话 → `pc-ui.typed` → `pc-db-verify.sent {localId:190}` → `pc-ui.sent` → `pc-sticker.scan/pick` → `pc-db-verify.sticker-sent {localId:191}` → `pc-sticker.sent` → `sticker-after-pc-sent` → `/say ok:true`。文字和后续表情都走 PC，没有再碰手机路径。
+- 阶段收尾验证：全量 `node --test` **664/664 通过**，`tsc --noEmit` 通过。引用与收藏表情（含翻页）的 PC 路径已实机跑通并接入 daemon；仍保留手机兜底的功能：读链接、无 PC 缓存的读图、收藏/保存表情、`wechat_plan` 非纯文本步骤。
