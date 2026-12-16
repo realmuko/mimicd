@@ -26,7 +26,7 @@ test("chatRowScore：精确/包含命中；OCR 认残和搜索结果噪声仍能
   assert.ok(chatRowScore("测试群甲", "测试群甲") >= 0.9);
   assert.ok(chatRowScore("alice", "alice") === 1);
   assert.ok(chatRowScore("包含 :alice", "alice") >= 0.9);
-  // 实际 OCR：搜索「alice」时把测试群乙读成带等号/错字的一行。
+  // OCR 认残一个字（3/4 个目标字）：仍应达到 0.72 的候选阈值。
   assert.ok(chatRowScore("= 测试群已", "测试群乙") >= 0.72);
   assert.equal(chatRowScore("alice", "测试群乙") < 0.72, true);
   assert.equal(chatRowScore("包含 :alice", "测试群甲") < 0.72, true);
@@ -44,7 +44,7 @@ test("pickChatRow：精确标题优先于「包含:xxx」摘要；同分取更�
 });
 
 test("pickChatRow：群聊搜索时选最上面的真实会话行，不被下方搜索网络结果的查询词抢走", () => {
-  // 实际 OCR：会话行把「灭」读成「火」(0.875)，下方链接里的查询词却读对 (0.95)。
+  // 会话行的群名被 OCR 读错一个字（0.75），下方链接里的查询词却读对（0.95）。
   const lines = [
     { text: "群聊", x: 106, y: 104, w: 30, h: 14 },
     { text: "测试群已", x: 161, y: 160, w: 140, h: 18 },
