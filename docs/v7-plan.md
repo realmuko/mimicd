@@ -169,3 +169,34 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - 事件链：`pc-send.attempt {chat:alice}` → `pc-ui.not-sent`（当前打开的会话是「测试群甲（23）」，不是目标「alice」）→ `pc-send.result {status:"not_sent"}` → `pc-send.fallback {via:"phone"}` → 原有手机技能 `wechat.send_text ok` → `send.succeeded {chat:alice, via:"proactive", text:"电脑端切换兜底测试"}`（HTTP 200）。
 - 说明：**PC 发现不是目标会话时不会输入、不会 Enter，明确 not_sent 后手机安全兜底**；alice 私聊收到的是手机发的这一条（只发一次）。
 - 当前生产：`pcSend.mode="auto"`，单段纯文本 PC 优先；适合当前已打开的目标会话。多段文本/引用/显式表情/切换会话回退手机。v7.0 第一版可上线行为：**已实现并真机验证（文本）**。
+
+## v7.0 第二阶段 — PC 侧 switchChat（Round 5）
+
+### 不能靠左侧列表 OCR
+
+- 试过 OCR 左侧列表找群行（`leftListRegion`）：带未读红点/高亮背景时，实测长群名会被读残、整行缺失或只对一半（scale 1~4 都不稳定）。**放弃该方案**。
+
+### 改用搜索框（实测可行）
+
+- 在 1102×801 的 PC 主窗，点搜索框（约 180,71）→ 清空 → 输入目标名 → 等结果 → **点搜索结果里的目标行**。
+- 直接按 Enter 不可靠：实测只是清空/关掉搜索，回到原会话。必须点结果行。
+- 安全限制：只选搜索结果区里**最上面的合格行**（`pickChatRow` 按 y 最小，不按分数最高）。原因：群聊名被 OCR 读残一位（「灭」→「火」，0.875）时，下方「搜索网络结果」的查询词却读对（0.95），按最高分会点到网页搜索。
+- 误点事故与恢复（15:36–15:41）：
+  - 一版按最高分点中了「搜索网络结果」，主窗变成 1525×801 带右侧搜索面板；
+  - 用 ESC 想关面板，把微信主窗藏到了托盘（`vis=False`，进程还在）；
+  - 修复 helper：`FindWechatMain` 不再要求 IsWindowVisible（隐藏时 `focus` 会 `ShowWindow` 恢复），新增手工 `resize` 动作（`MoveWindow` 按 DWM 边界差值调回 1102×801）；关掉右面板 X 后 resize 恢复完整布局和正常标题 OCR。
+  - 之后清干净状态重测 `alice ⇄ 测试群甲` 两个方向：搜索点结果后 afterTitle 分别准确读到 `alice`、`测试群甲（23）`，且没有发送任何消息。
+- `src/act/pc-switcher.ts`：`createOcrChatSwitcher` + `searchBoxPoint/searchResultRegion/chatRowScore/pickChatRow`；`test/pc-switcher.test.mjs` 6 个测试。
+- `tools/daemon.ts` 已给 `PcWechatTextSender` 传入 `switchChat: rig.switchChat`。`PcWechatTextSender` 切换后会重新截图+OCR 核对右侧标题，不匹配就 not_sent（手机兜底），不会向错误会话输入。
+- 待办：等当前 pending 清空后重启 daemon 加载切换代码，再用 `/say` 验证「当前在别的会话也能 PC 发送成功」。
+
+### Round 5 verified — daemon 内跨会话 PC 发送成功
+
+- 15:47:46 重启（run `r-20261216-154746-f5e7`）后，当前 PC 微信停在「测试群甲」；调用 `/say {chat:"alice", text:"电脑端切换成功测试"}`。
+- 事件：
+  - `pc-send.attempt {chat:"alice", chars:9}`；
+  - `pc-ui.switch-chat {from:"测试群甲（23）"}` → `pc-switch.clicked {x:180,y:171, score:1, ocr:"alice"}`；
+  - `pc-ui.typed` → `pc-db-verify.sent {localId:187, attempt:1}` → `pc-ui.sent` → `pc-send.result status:sent`。
+  - 说明 **PC 自动切会话到 alice 后成功发了 PC 文本，库也确认了**。
+- 这次 HTTP 返回 422 但文字已经发出：PC 文字成功后，原表情闸随机通过（`无语`），手机补表情 `wechat.send_sticker_mood` 在第 4 步找不到目标表情而失败 → `say` 按原手机路径语义返回 `ok:false`。这是既有的「文字已发，表情没发出去」语义，不代表 PC 失败；事件里 text/cursor 都证明文字已进入 alice 且只发一次。引以为戒：看 `/say` 的 422 要看 reason 和 `pc-send.result`，别盲目重试。
+- 至此 v7.0 第二阶段：**支持 PC 发送时用搜索框安全切会话**（当前 PC 会话不是目标时不再直接 not_sent→手机，而是先试切）；搜索点完仍会严格复核右侧标题。
