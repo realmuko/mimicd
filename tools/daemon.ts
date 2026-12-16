@@ -692,9 +692,13 @@ async function sendReply(
 /**
  * v7.0：PC 优先的文本发送入口。
  *
- * 第一版灰度范围故意很小：只接管「单段、无引用、无显式/推断表情」的纯文本；
+ * 第一版灰度范围故意很小：只接管「单段、无引用、模型没显式指定表情」的纯文本；
  * 其他情况完全走原来的手机路径（行为不变）。调用方已经持有 send 互斥锁，
  * 这里的手机兜底直接调 sendReplyInnerPhone，不再重复拿锁。
+ *
+ * 注意 inferMood 永远会返回一个兜底值（无语），所以不能用「推断出的 mood 为空」
+ * 来判断能不能走 PC。PC 把文字发成功之后，仍按手机原路径的概率/冷却闸，决定要不要
+ * 让手机**只补发一个表情**（text 为空，不会再发一遍文字）。
  */
 async function sendReplyInner(
   chat: string,
@@ -702,13 +706,11 @@ async function sendReplyInner(
 ): Promise<{ ok: boolean; reason?: string; textSent?: boolean; stickerSent?: boolean; mood?: string }> {
   const text = (kind.text ?? "").trim();
   const quoteText = String(kind.quoteText ?? "").trim();
-  const pcEligibleBase = Boolean(pcSendRig) && pcSendMode !== "phone" && text.length > 0 && quoteText.length === 0 && kind.stickerMood === undefined;
-  if (pcEligibleBase && pcSendRig) {
+  if (pcSendRig && pcSendMode !== "phone" && text.length > 0 && quoteText.length === 0 && kind.stickerMood === undefined) {
     const segments = splitReplySegments(text, {
       ...(replyCfg.segmentsMax > 0 ? { maxSegments: replyCfg.segmentsMax } : { maxSegments: 0 }),
     });
-    const inferredMood = replyCfg.stickerFallback ? inferMood(text) : undefined;
-    if (segments.length === 1 && inferredMood === undefined) {
+    if (segments.length === 1) {
       let baseline: PcSendBaseline | null = null;
       const rig = pcSendRig;
       const pcTextSender: PcTextSender = {
@@ -724,20 +726,58 @@ async function sendReplyInner(
           return uiSender.sendText(c, t);
         },
       };
+      let phoneResult: { ok: boolean; reason?: string; textSent?: boolean; stickerSent?: boolean; mood?: string } | null = null;
       const routed = await sendTextWithFallback({
         chat,
         text,
         mode: pcSendMode,
         pc: pcTextSender,
-        phone: () => sendReplyInnerPhone(chat, kind),
+        phone: async () => {
+          phoneResult = await sendReplyInnerPhone(chat, kind);
+          return phoneResult;
+        },
         verifyByPcDb: async () => (baseline ? await rig.dbVerifier.verify(baseline, text) : "unknown"),
         log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "pc-send" }),
       });
-      return {
-        ok: routed.ok,
-        ...(routed.reason ? { reason: routed.reason } : {}),
-        textSent: Boolean(routed.textSent),
-      };
+      if (routed.via === "phone") {
+        return (
+          phoneResult ?? {
+            ok: routed.ok,
+            ...(routed.reason ? { reason: routed.reason } : {}),
+            textSent: Boolean(routed.textSent),
+          }
+        );
+      }
+      if (!routed.ok || !routed.textSent) {
+        return { ok: false, ...(routed.reason ? { reason: routed.reason } : {}), textSent: Boolean(routed.textSent) };
+      }
+      // PC 已经把文字发出去。后续只可能补一个表情（走原来的手机表情通道）。
+      const mood = replyCfg.stickerFallback ? inferMood(text) : undefined;
+      if (mood === undefined) return { ok: true, textSent: true, stickerSent: false };
+      eventLog.append("note", { stage: "sticker-mood-fallback", chat, mood }, { src: "handoff" });
+      const last = lastStickerAt.get(chat) ?? 0;
+      const cooldownMs = replyCfg.stickerCooldownMin * 60 * 1000;
+      const cooling = cooldownMs > 0 && Date.now() - last < cooldownMs;
+      const missChance = replyCfg.stickerChance < 1 && Math.random() >= replyCfg.stickerChance;
+      if (cooling || missChance) {
+        eventLog.append(
+          "note",
+          {
+            stage: "sticker-gate",
+            chat,
+            skipped: cooling ? "cooldown" : "chance",
+            cooldownMin: replyCfg.stickerCooldownMin,
+            chance: replyCfg.stickerChance,
+          },
+          { src: "handoff" },
+        );
+        return { ok: true, textSent: true, stickerSent: false, mood };
+      }
+      const stickerOnly = await sendReplyInnerPhone(chat, { stickerMood: mood });
+      if (!stickerOnly.ok) {
+        return { ok: false, reason: `文字已发，表情没发出去：${stickerOnly.reason ?? "未知原因"}`, textSent: true, stickerSent: false, mood };
+      }
+      return { ok: true, textSent: true, stickerSent: Boolean(stickerOnly.stickerSent), mood };
     }
   }
   return sendReplyInnerPhone(chat, kind);

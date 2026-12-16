@@ -126,3 +126,13 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
   - 第一版只接管「**单段、无引用、无 stickerMood、推断不出表情**」的纯文本（`sendReplyInner` 内部的 `pcEligibleBase`）；其余一律走原 `sendReplyInnerPhone`，行为不变。
   - `sendTextWithFallback` 的 `pc` 是包了一层 baseline 的 `PcWechatTextSender`；`verifyByPcDb` 复用同一个 baseline。进入 router 前拿 snapshot，`auto` 下标题不符等 `not_sent` 才回退手机。若 `pcSend.mode=auto` 时没有 PC 本地库，启动日志记 `pc-send-init ok:false` 并完全不启用 PC 路径。
 - 还没做：把新版 `daemon.ts` 部署到笔记本、配置 `pcSend.mode="auto"` 灰度并观察真实自动聊天；`switchChat` 还没实现（当前打开的会话不是目标时 PC 必然 `not_sent` 回退手机）。
+
+### P1 进展（Round 4）
+
+- 已把 v7 新文件 + 修改后的 `tools/daemon.ts` 部署到笔记本；配置 `data/config.json` 加 `pcSend: { mode: "auto" }`，配置备份 `data/config.json.bak-before-pcSend-20261216`。通过 `ctl restart` 维护窗口重启，13:54:34 新进程起来，事件 `pc-send-init {ok:true,mode:"auto",shotsDir:"D:\\mimicd\\data\\pc-ui"}`。
+- **发现并修复一个会让 PC 路径永不触发的 bug**：`inferMood()` 永远返回一个兜底值（无语），所以第一版接线里 `inferredMood === undefined` 的条件永远不成立。13:57 的主动测试 `/say`「PC 自动发送接入测试」实际走了手机（`send.succeeded via proactive`，没有 `pc-send.*` 事件）。
+  - 修复：PC 接管条件改为「单段纯文本、无引用、模型没显式指定 stickerMood」，不再要求推断 mood 为空。
+  - 如果 PC 把文字发成功：仍按手机原路径的概率/冷却闸决定是否补表情；需要补时调用 `sendReplyInnerPhone(chat,{stickerMood})`（text 为空）只发一个表情，不再重复发文字。PC 失败安全回退手机时则原样调用原手机函数（文字+表情一次完成）。
+  - 该修复已通过 `tsc --noEmit`，待重新部署验证（见后续记录）。
+- 13:54 重启后的真实自动聊天：测试群甲一条模型回复被拆成 2 段 → 按设计走原手机路径（`reply-segments n:2`、`wechat.send_texts` 成功）；这条不算 PC 路径验证。
+- 13:57 有一条测试群乙 pending 挂起等待主模型，说明重启后 PC 读库/待办链路正常；该 pending 未完成前不动第二次重启，避免丢正在处理的回复。
