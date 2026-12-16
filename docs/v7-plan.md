@@ -72,7 +72,7 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 |---|---|---|
 | 发送路由（PC 优先 / 手机兜底） | `src/act/pc-send.ts` | **已完成，12 个单测**。纯逻辑：三态结果、unknown 先查库再决定、绝不误兜底 |
 | PC UI 操作器（前台守卫 → 截图/OCR → 点击/输入/Enter → 确认） | `src/act/pc-ui.ts`（待写） | 待做。需要把已验证的系统输入流程封装成可注入依赖 |
-| Windows / 交互会话驱动（PowerShell/CUA） | `tools/pc-...`（待写） | 待做。切前台、截图、点击、Unicode 输入、Enter、OCR 标题 |
+| Windows / 交互会话驱动（PowerShell/CUA） | `src/pc/windows-ui.ts` + `tools/pc-ui/pc-wechat-ui.ps1` | **驱动底层已完成并真机验证**：focus / shot / click / type(Unicode 粘贴) / key。OCR 标题与目标校验在操作器层做 |
 | 接入 daemon 的 `sendReplyInner` | `tools/daemon.ts`（待改） | 待做。`pcSend.mode` 三态（auto / pc / phone），默认 **phone** 直到真机灰度 |
 | 引用 / 表情 / 图片 / 链接 | 后续阶段 | 未做 |
 
@@ -94,4 +94,7 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 ## 2026-12-16 P0 进展
 
 - git：`feat/v7` 从 `wip/v6-worktree-20261216` 切出。基线 606 tests 全过；`src/act/pc-send.ts` + `test/pc-send.test.mjs` 新增 12 个测试全过。
-- **还没做**：真实 Windows 操作器、daemon 接入、表情/图片/引用，都还没动；线上仍在 v6 行为。
+- Windows 驱动 `src/pc/windows-ui.ts` 包 `tools/pc-ui/pc-wechat-ui.ps1`（PowerShell P/Invoke，只做动作）：
+  - 真机（Node 子进程在笔记本交互会话里调用）验证：`focus` 成功；`shot` 得到与 CUA 相同的 1102×801 窗口坐标（DWM extended frame）；
+  - 真机走完 `focus → click(520,650) → typeText("PC 操作层测试") → key("ENTER")`，测试群甲出现绿色气泡「PC 操作层测试」，只按一次 Enter（13:40 截图核对）。测试文本会写剪贴板，后续要补恢复。
+- **还没做**：PC UI 操作器（截图/OCR 校验会话标题、点击输入框后确认聚焦、发送后确认与查库）、daemon 接入、表情/图片/引用，都还没动；线上仍在 v6 行为。`WindowsWechatUi` 目前只是底层驱动，**不对外提供“发到哪个会话”**，别绕过上层直接发。
