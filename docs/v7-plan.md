@@ -1,0 +1,96 @@
+# v7.0：PC 优先操作（开发中）
+
+> 2026-12-16 开工。分支 `feat/v7`（从 `wip/v6-worktree-20261216` 切出，v7 动工前基线 606 个测试全过）。
+> 本文是交接文档：**状态以这里为准**，不要看到「测试通过」就当成 v7 已上线。
+
+## 目标（ta 定的方向）
+
+1. **PC 优先**：读消息继续走 PC 微信本地库；**发送/操作**迁到 PC 端 CUA/系统输入。
+2. **手机保留**：手机端已有功能一个不删；PC 端操作不了时回退手机。
+3. **手机只作补充**：登录（扫码）、掉线重登、PC 不可用时的保底。
+4. 后续覆盖：文本（已手工验证）、引用、表情包、图片、链接、@、转发等。
+
+## 2026-12-16 手工验证的事实（用笔记本 DSH 的 CUA 系统输入）
+
+已验证：
+
+- CUA 可发现微信主窗、截图；百炼 `deepseek-v4.1-flash-1214` 能读 CUA 截图并正确描述。
+- 微信在**前台**时，`win.click([x,y], { useSystemInput: true })` 坐标准确：
+  - 点搜索框会出绿色聚焦框 + 麦克风图标；
+  - 点输入框会出绿色光标；`typeText` 中文正常；
+  - 系统输入 Enter 能发送，各只发一次。
+- 真实发送成功：
+  - alice 私聊：「CUA PC 发送测试 1213」「第二条：中文发送测试成功。」
+  - 测试群甲：「电脑端测试一条」（左侧列表点群行切换，发前核对右侧群名/人数）。
+- 后台窗口消息点击（`useSystemInput` 省略/false）：`foregroundChanged:null`，**搜索框没拿到焦点**；
+  随后的 `typeText` 是系统输入，把微信带到前台，但字进了原来有焦点的聊天输入框
+  → **以前「坐标不准」的结论作废，原因是投递方式和前台条件不对**。
+
+限制（目前仍然成立）：
+
+- `app.activate()` 被 Windows 拒：`FOREGROUND_DENIED`。
+- CUA 看不到 Windows 任务栏（explorer app 只有文件资源管理器窗口）；`findApps('任务栏')` 为空。
+- CUA 发系统 `Alt+Tab` 被拒：`UNSUPPORTED: This shortcut acts on the system rather than the selected application`。
+- **能用的切前台方式**：交互桌面会话里用 `SetForegroundWindow` 的辅助脚本（2026-12-16 实测成功）。
+  这不是 CUA 接口，是 PC 操作器自己的「前台守卫」。
+- `useSystemInput:true` 要本会话授权：「允许智能体直接控制你的键盘和鼠标吗？→ 本会话允许」。
+  DSH 重启/会话关闭后失效，需要重新授权（DP：我们可以自己点界面同意）。
+- 系统输入期间会抢占用户的真实键鼠；连续发送需要输入间隔（CUA 自带 input gap 策略）。
+- CUA/截图读取不是 100% 可靠：V4-Pro 曾把已打开的会话误读成空白。**发送不能只信模型描述，要核对固定证据**。
+
+## 架构（草案）
+
+```
+perception (已有, 不改)      decide (已有)              act
+PC 本地库 / DB  ───────►  待办/简报/主模型  ───────►  发送路由器 (src/act/pc-send.ts)
+                                                           │
+                                           ┌───────────────┴───────────────┐
+                                    PC 发送器 (主)                 手机发送器 (原 sendReplyInner)
+                                    │ 前台守卫                    │
+                                    │ 截图/OCR 核对标题           │
+                                    │ 点击输入框 → typeText → Enter │
+                                    │ 发送后确认（截图 + PC 库）   │
+                                    └───────────────┬───────────────┘
+                                                    │ 发送结果
+                                       sent / not_sent / unknown
+                                                    │
+                          unknown → 必须查 PC 库：sent→成功；not_sent→手机兜底；
+                                      仍 unknown→停止并告警（绝不再发手机）
+```
+
+### 安全不变量
+
+1. 只有**还没按过发送键**的前置失败才能归 `not_sent`；按过 Enter 之后的异常一律 `unknown`。
+2. `unknown` 只允许在 PC 库明确确认「没有这条 outgoing」后回退手机；查不清就停，宁可少发。
+3. 发送前核对目标会话标题；标题不符不输入、不按 Enter。
+4. PC 发送与手机发送都走同一把发送互斥锁，任何时刻只允许一个发送者。
+5. 每轮 PC 操作都回写事件：`pc-send.attempt/result/verify/fallback`，便于复盘与统计。
+
+## 分层与文件
+
+| 层 | 文件 | 状态 |
+|---|---|---|
+| 发送路由（PC 优先 / 手机兜底） | `src/act/pc-send.ts` | **已完成，12 个单测**。纯逻辑：三态结果、unknown 先查库再决定、绝不误兜底 |
+| PC UI 操作器（前台守卫 → 截图/OCR → 点击/输入/Enter → 确认） | `src/act/pc-ui.ts`（待写） | 待做。需要把已验证的系统输入流程封装成可注入依赖 |
+| Windows / 交互会话驱动（PowerShell/CUA） | `tools/pc-...`（待写） | 待做。切前台、截图、点击、Unicode 输入、Enter、OCR 标题 |
+| 接入 daemon 的 `sendReplyInner` | `tools/daemon.ts`（待改） | 待做。`pcSend.mode` 三态（auto / pc / phone），默认 **phone** 直到真机灰度 |
+| 引用 / 表情 / 图片 / 链接 | 后续阶段 | 未做 |
+
+## 阶段计划
+
+- **P0（本次）**：git 分支与基线；发送路由 + 单测；方案文档。不改线上发送路径（默认还是手机）。
+- **P1**：PC UI 操作器 + Windows 驱动封装；离线假 driver 测试全链路；真机 alice 单聊手动发一条。
+- **P2**：接入 daemon，feature flag 关闭；dry-run/影子跑；灰度到 alice 或测试群甲，观察一周逻辑。
+- **P3**：PC 为主 + 手机兜底打开；再逐项加引用/表情/图片/链接。
+- **P4**：PC 稳定后，手机只保留登录/掉线/兜底与旧能力入口。
+
+## 回滚
+
+- 发送路由器默认不接管现有 `sendReplyInner`；任何问题直接回退 `pcSend.mode = "phone"`（或删掉配置）。
+- v7 开工前基线：commit `ca271a9`（`wip/v6-worktree-20261216`，606 tests green）。
+- 笔记本上 v7 部署前先备份 `D:\mimicd`（见 `dsh-upgrade` 记录）。
+
+## 2026-12-16 P0 进展
+
+- git：`feat/v7` 从 `wip/v6-worktree-20261216` 切出。基线 606 tests 全过；`src/act/pc-send.ts` + `test/pc-send.test.mjs` 新增 12 个测试全过。
+- **还没做**：真实 Windows 操作器、daemon 接入、表情/图片/引用，都还没动；线上仍在 v6 行为。
