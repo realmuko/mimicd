@@ -181,12 +181,13 @@ export class PcWechatTextSender implements PcTextSender {
     let shot = await capture("before");
     if ("error" in shot) return notSent(`发送前截图失败：${shot.error}`);
     let title = await readChatTitle(this.#ocr, shot.png, shot.w, shot.h);
-    if (!title.ok) return notSent(title.reason);
-    if (normalizeChatTitle(title.title) !== normalizeChatTitle(chat)) {
+    // 刚登录时没有打开的会话（右侧空白）→ 读不到标题，也应该尝试切到目标会话。
+    if (!title.ok && !this.#switchChat) return notSent(title.reason);
+    if (!title.ok || normalizeChatTitle(title.title) !== normalizeChatTitle(chat)) {
       if (!this.#switchChat) {
-        return notSent(`当前打开的会话是「${title.title}」，不是目标「${chat}」`);
+        return notSent(`当前打开的会话是「${title.ok ? title.title : "无法读取"}」，不是目标「${chat}」`);
       }
-      this.#log("pc-ui.switch-chat", { chat, from: title.title });
+      this.#log("pc-ui.switch-chat", { chat, from: title.ok ? title.title : "(unreadable)" });
       let sw: { ok: boolean; reason?: string };
       try {
         sw = await this.#switchChat(chat);
