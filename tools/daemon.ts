@@ -720,9 +720,24 @@ async function sendReplyInner(
     const segments = splitReplySegments(text, {
       ...(replyCfg.segmentsMax > 0 ? { maxSegments: replyCfg.segmentsMax } : { maxSegments: 0 }),
     });
-    if (segments.length === 1) {
+    if (segments.length > 1) {
+      eventLog.append(
+        "note",
+        { stage: "reply-segments", chat, n: segments.length, lens: describeSegments(segments), via: "pc" },
+        { src: "handoff" },
+      );
+    }
+    const rig = pcSendRig;
+    const remaining = segments.slice();
+    const total = segments.length;
+    let sent = 0;
+    // 一段一段走 PC；某一段在按 Enter 前明确失败 → 手机只补「还没发的那几段」。
+    while (remaining.length > 0) {
+      const segment = remaining[0]!;
+      const label = total > 1 ? `${sent + 1}/${total}` : undefined;
+      const logPc = (stage: string, detail: Record<string, unknown>) =>
+        eventLog.append("note", { stage, ...detail, ...(label ? { segment: label } : {}) }, { src: "pc-send" });
       let baseline: PcSendBaseline | null = null;
-      const rig = pcSendRig;
       const pcTextSender: PcTextSender = {
         sendText: async (c, t) => {
           baseline = await rig.dbVerifier.snapshot(c);
@@ -732,7 +747,7 @@ async function sendReplyInner(
             workDir: pcShotsDir,
             switchChat: rig.switchChat,
             verifySent: async () => (baseline ? await rig.dbVerifier.verify(baseline, t) : "unknown"),
-            log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "pc-send" }),
+            log: logPc,
           });
           return uiSender.sendText(c, t);
         },
@@ -740,15 +755,15 @@ async function sendReplyInner(
       let phoneResult: { ok: boolean; reason?: string; textSent?: boolean; stickerSent?: boolean; mood?: string } | null = null;
       const routed = await sendTextWithFallback({
         chat,
-        text,
+        text: segment,
         mode: pcSendMode,
         pc: pcTextSender,
         phone: async () => {
-          phoneResult = await sendReplyInnerPhone(chat, kind);
+          phoneResult = await sendReplyInnerPhone(chat, { text: remaining.join("\n") });
           return phoneResult;
         },
-        verifyByPcDb: async () => (baseline ? await rig.dbVerifier.verify(baseline, text) : "unknown"),
-        log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "pc-send" }),
+        verifyByPcDb: async () => (baseline ? await rig.dbVerifier.verify(baseline, segment) : "unknown"),
+        log: logPc,
       });
       if (routed.via === "phone") {
         return (
@@ -760,36 +775,38 @@ async function sendReplyInner(
         );
       }
       if (!routed.ok || !routed.textSent) {
-        return { ok: false, ...(routed.reason ? { reason: routed.reason } : {}), textSent: Boolean(routed.textSent) };
+        return { ok: false, ...(routed.reason ? { reason: routed.reason } : {}), textSent: sent > 0 };
       }
-      // PC 已经把文字发出去。后续只可能补一个表情（走原来的手机表情通道）。
-      const mood = replyCfg.stickerFallback ? inferMood(text) : undefined;
-      if (mood === undefined) return { ok: true, textSent: true, stickerSent: false };
-      eventLog.append("note", { stage: "sticker-mood-fallback", chat, mood }, { src: "handoff" });
-      const last = lastStickerAt.get(chat) ?? 0;
-      const cooldownMs = replyCfg.stickerCooldownMin * 60 * 1000;
-      const cooling = cooldownMs > 0 && Date.now() - last < cooldownMs;
-      const missChance = replyCfg.stickerChance < 1 && Math.random() >= replyCfg.stickerChance;
-      if (cooling || missChance) {
-        eventLog.append(
-          "note",
-          {
-            stage: "sticker-gate",
-            chat,
-            skipped: cooling ? "cooldown" : "chance",
-            cooldownMin: replyCfg.stickerCooldownMin,
-            chance: replyCfg.stickerChance,
-          },
-          { src: "handoff" },
-        );
-        return { ok: true, textSent: true, stickerSent: false, mood };
-      }
-      const stickerOnly = await sendReplyInnerPhone(chat, { stickerMood: mood });
-      if (!stickerOnly.ok) {
-        return { ok: false, reason: `文字已发，表情没发出去：${stickerOnly.reason ?? "未知原因"}`, textSent: true, stickerSent: false, mood };
-      }
-      return { ok: true, textSent: true, stickerSent: Boolean(stickerOnly.stickerSent), mood };
+      sent++;
+      remaining.shift();
     }
+    // 全部段都由 PC 发出。后续只可能补一个表情（走原来的手机表情通道）。
+    const mood = replyCfg.stickerFallback ? inferMood(text) : undefined;
+    if (mood === undefined) return { ok: true, textSent: true, stickerSent: false };
+    eventLog.append("note", { stage: "sticker-mood-fallback", chat, mood }, { src: "handoff" });
+    const last = lastStickerAt.get(chat) ?? 0;
+    const cooldownMs = replyCfg.stickerCooldownMin * 60 * 1000;
+    const cooling = cooldownMs > 0 && Date.now() - last < cooldownMs;
+    const missChance = replyCfg.stickerChance < 1 && Math.random() >= replyCfg.stickerChance;
+    if (cooling || missChance) {
+      eventLog.append(
+        "note",
+        {
+          stage: "sticker-gate",
+          chat,
+          skipped: cooling ? "cooldown" : "chance",
+          cooldownMin: replyCfg.stickerCooldownMin,
+          chance: replyCfg.stickerChance,
+        },
+        { src: "handoff" },
+      );
+      return { ok: true, textSent: true, stickerSent: false, mood };
+    }
+    const stickerOnly = await sendReplyInnerPhone(chat, { stickerMood: mood });
+    if (!stickerOnly.ok) {
+      return { ok: false, reason: `文字已发，表情没发出去：${stickerOnly.reason ?? "未知原因"}`, textSent: true, stickerSent: false, mood };
+    }
+    return { ok: true, textSent: true, stickerSent: Boolean(stickerOnly.stickerSent), mood };
   }
   return sendReplyInnerPhone(chat, kind);
 }

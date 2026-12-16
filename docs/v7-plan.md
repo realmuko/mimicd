@@ -200,3 +200,22 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
   - 说明 **PC 自动切会话到 alice 后成功发了 PC 文本，库也确认了**。
 - 这次 HTTP 返回 422 但文字已经发出：PC 文字成功后，原表情闸随机通过（`无语`），手机补表情 `wechat.send_sticker_mood` 在第 4 步找不到目标表情而失败 → `say` 按原手机路径语义返回 `ok:false`。这是既有的「文字已发，表情没发出去」语义，不代表 PC 失败；事件里 text/cursor 都证明文字已进入 alice 且只发一次。引以为戒：看 `/say` 的 422 要看 reason 和 `pc-send.result`，别盲目重试。
 - 至此 v7.0 第二阶段：**支持 PC 发送时用搜索框安全切会话**（当前 PC 会话不是目标时不再直接 not_sent→手机，而是先试切）；搜索点完仍会严格复核右侧标题。
+
+## v7.0 第三阶段 — 多段 PC 文本 + 隐私清理
+
+### 多段文本
+
+- 之前 `sendReplyInner` 只在 `segments.length === 1` 时走 PC；模型回复被拆成两条（很常见）就整体回手机。
+- 现在按段顺序走 PC：每段独立 `pc-send.attempt` / `pc-sent` 确认；某段在 Enter 前明确失败才让手机只补「当前段 + 后面的段」；如果前几段已发，返回 `textSent=true`。全部段 PC 发成功后才走原来的表情概率/冷却闸。
+- 真机验证（`r-20261216-165047-f470`，16:50 重启后）：给 `alice` 发两行文本「多段测试第一句\n多段测试第二句」：
+  - HTTP 200 `{ok:true}`；
+  - `pc-send.attempt ... segment:"1/2"` → `pc-db-verify.sent localId=188` → `pc-send.result status:sent`；
+  - `pc-send.attempt ... segment:"2/2"` → `pc-db-verify.sent localId=189` → `pc-send.result status:sent`；
+  - 最后 `send.succeeded {text:"多段测试第一句\n多段测试第二句"}`；两段都来自 PC（无手机文字发送动作）。
+
+### 隐私清理
+
+- 审计发现 tracked 文件里有真实群名/昵称/本机 SSH 示例（主要是 v6/v7 文档与测试用真实名字）；没有发现 tracked 的真实 API key / wxid（`git grep` 扫描 `sk-*`、`ghp_`、Bearer 常量等均无）。
+- 已把 tracked 文件中出现的真实群名/联系人名/个人昵称替换成「测试群甲 / 测试群乙 / alice / 测试账号 / 测试群友甲」等占位符；docs 中引用的真实 OCR 读残例子也同步改成泛化写法，测试继续通过。
+- `.gitignore` 增加 `_deploy-bak-*`：部署脚本在仓库根生成的本机配置备份（含真实 wxid / 群名，可能还有 token）永远不入库。
+- 本轮清理覆盖 feat/v7 上的提交历史；更早的 main/feat/v6 上已有的历史未动。
