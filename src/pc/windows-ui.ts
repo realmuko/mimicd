@@ -71,6 +71,7 @@ export interface WindowsWechatShot {
 export type WindowsWechatKey = "ENTER" | "ESC" | "TAB" | "BACKSPACE" | "DOWN" | "UP";
 
 type HelperResult = Record<string, unknown> & { ok?: boolean; error?: string };
+export type WindowsUiActionResult = Record<string, unknown> & { ok: boolean; error?: string };
 
 export class WindowsWechatUi {
   readonly #helperPath: string;
@@ -87,7 +88,7 @@ export class WindowsWechatUi {
     return this.#helperPath;
   }
 
-  async #call(action: string, extra: string[] = []): Promise<HelperResult> {
+  async #call(action: string, extra: string[] = []): Promise<WindowsUiActionResult> {
     const args = [
       "-NoProfile",
       "-NonInteractive",
@@ -111,7 +112,8 @@ export class WindowsWechatUi {
     } catch (err) {
       return { ok: false, error: `helper failed: ${String((err as Error)?.message ?? err).slice(0, 300)}` };
     }
-    return parseHelperResult(stdout);
+    const parsed = parseHelperResult(stdout);
+    return { ...parsed, ok: parsed.ok === true };
   }
 
   async info(): Promise<WindowsWechatInfo> {
@@ -127,17 +129,17 @@ export class WindowsWechatUi {
   }
 
   /** 窗口截图像素坐标（截图 = 1102×801 时就是该坐标系）。要求微信已在前台。 */
-  async click(x: number, y: number): Promise<HelperResult> {
+  async click(x: number, y: number): Promise<WindowsUiActionResult> {
     return this.#call("click", ["-X", String(Math.round(x)), "-Y", String(Math.round(y))]);
   }
 
   /** 粘贴一段 Unicode 文本到当前焦点输入框（会改写剪贴板）。 */
-  async typeText(text: string): Promise<HelperResult> {
+  async typeText(text: string): Promise<WindowsUiActionResult> {
     return this.#call("type", ["-TextB64", Buffer.from(text, "utf8").toString("base64")]);
   }
 
   /** 发送一个真实按键（当前只支持 ENTER/ESC/TAB/BACKSPACE/DOWN/UP）。 */
-  async key(key: WindowsWechatKey): Promise<HelperResult> {
+  async key(key: WindowsWechatKey): Promise<WindowsUiActionResult> {
     return this.#call("key", ["-Key", key]);
   }
 }

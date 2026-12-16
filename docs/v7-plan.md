@@ -116,4 +116,13 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 
 - `src/pc/sent-verify.ts`：`PcDbSentVerifier` + `outgoingAfter`；单测 `test/pc-sent-verify.test.mjs` 7 个通过。
 - 真机只读探测已确认：PC 本地库的 `readChat` 能读到我们 12:13 在 alice 发的两条 `from:'me'` 消息（localId 184/185），所以按 localId 水位回查可行；库也不受终端编码影响（终端显示乱码只是 stdout 的代码页问题）。
-- **还没**：把它接进 `PcWechatTextSender.verifySent` 与 daemon 的 `sendTextWithFallback`。
+- **真机整链路已走通**（13:47，用实际 `PcWechatTextSender` + `WindowsWechatUi` + `Ocr` + `PcDbSentVerifier`，经 dsh-run 的交互会话、Node 子进程）：
+  - 目标「测试群甲」，文本「PC UI 操作器测试」；baseline maxLocalId=22069；
+  - focus → before 截图 → 标题 OCR → 点击输入框 → typeText → 输入框 OCR（`pc-ui.typed`）→ Enter → after 截图；
+  - `PcDbSentVerifier` 第 1 次轮询查到 `from:me`「PC UI 操作器测试」localId=22072 → `sent`。
+  - 截图留档 `D:\dsh-upgrade\pc-ui-live\...before/typed/after.png`；after 截图里出现绿色气泡，只发一次。
+- daemon 接线（`tools/daemon.ts`）已写但**还没部署到笔记本、也没真机开**：
+  - 配置 `pcSend.mode`：`phone`（默认）/ `auto` / `pc`；初始化 `PC UI + OCR(scale2) + PC 库 verifier`，日志 stage `pc-send-init`。
+  - 第一版只接管「**单段、无引用、无 stickerMood、推断不出表情**」的纯文本（`sendReplyInner` 内部的 `pcEligibleBase`）；其余一律走原 `sendReplyInnerPhone`，行为不变。
+  - `sendTextWithFallback` 的 `pc` 是包了一层 baseline 的 `PcWechatTextSender`；`verifyByPcDb` 复用同一个 baseline。进入 router 前拿 snapshot，`auto` 下标题不符等 `not_sent` 才回退手机。若 `pcSend.mode=auto` 时没有 PC 本地库，启动日志记 `pc-send-init ok:false` 并完全不启用 PC 路径。
+- 还没做：把新版 `daemon.ts` 部署到笔记本、配置 `pcSend.mode="auto"` 灰度并观察真实自动聊天；`switchChat` 还没实现（当前打开的会话不是目标时 PC 必然 `not_sent` 回退手机）。

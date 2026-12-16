@@ -42,6 +42,10 @@ import { HttpBrain, ScriptedBrain, type Brain } from "../src/brain/brain.ts";
 import { inQuietHours, type PolicyConfig } from "../src/policy/policy.ts";
 import type { PcConfig, PcSource } from "../src/pc/types.ts";
 import { createPcSource } from "../src/pc/source.ts";
+import { WindowsWechatUi } from "../src/pc/windows-ui.ts";
+import { PcDbSentVerifier, type PcSendBaseline } from "../src/pc/sent-verify.ts";
+import { PcWechatTextSender } from "../src/act/pc-ui.ts";
+import { sendTextWithFallback, type PcSendAttempt, type PcTextSender } from "../src/act/pc-send.ts";
 
 function arg(name: string, fallback = ""): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -105,6 +109,18 @@ interface FileConfig {
     retentionDays?: number;
     /** 备份目录；不填 = `<库目录>/backup` */
     backupDir?: string;
+  };
+  /**
+   * v7.0：PC 优先发送。默认 phone（完全保留旧行为）。
+   * auto = 当前打开的会话正好是目标时走 PC，否则/失败安全回退手机；
+   * pc = 只走 PC（调试）；phone = 只走手机。第一版只接管「单段纯文本、无引用、无表情」。
+   */
+  pcSend?: {
+    mode?: "phone" | "auto" | "pc";
+    /** 截图存哪；默认 data/pc-ui */
+    shotsDir?: string;
+    verifyAttempts?: number;
+    verifyPollMs?: number;
   };
   token?: string;
 }
@@ -272,6 +288,40 @@ try {
 } catch (err) {
   pc = undefined;
   eventLog.append("note", { stage: "pc-init", error: (err as Error).message, mode: pcConfig.mode }, { src: "pc" });
+}
+
+// v7.0 PC 优先发送的装配。默认 phone = 完全不碰；只有配置显式打开才创建。
+// 需要 PC 本地库做发送后回查（否则 Enter 之后只能是 unknown，不能算成功）。
+const pcSendCfg = fileConfig.pcSend ?? {};
+const pcSendMode = pcSendCfg.mode ?? "phone";
+const pcShotsDir = resolve(pcSendCfg.shotsDir ?? join(dataDir, "pc-ui"));
+interface PcSendRig {
+  winUi: WindowsWechatUi;
+  titleOcr: Ocr;
+  dbVerifier: PcDbSentVerifier;
+}
+let pcSendRig: PcSendRig | null = null;
+if (pcSendMode !== "phone") {
+  if (!pc) {
+    eventLog.append("note", { stage: "pc-send-init", ok: false, reason: "PC 本地库不可用，PC 发送不启用" }, { src: "pc-send" });
+  } else {
+    try {
+      mkdirSync(pcShotsDir, { recursive: true });
+      pcSendRig = {
+        winUi: new WindowsWechatUi(),
+        titleOcr: new Ocr({ script: resolve(fileConfig.ocrScript ?? "tools/ocr/ocr.ps1"), workDir: join(dataDir, "tmp"), scale: 2 }),
+        dbVerifier: new PcDbSentVerifier(pc, {
+          attempts: pcSendCfg.verifyAttempts ?? 5,
+          pollMs: pcSendCfg.verifyPollMs ?? 700,
+          log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "pc-send" }),
+        }),
+      };
+      eventLog.append("note", { stage: "pc-send-init", ok: true, mode: pcSendMode, shotsDir: pcShotsDir }, { src: "pc-send" });
+    } catch (err) {
+      pcSendRig = null;
+      eventLog.append("note", { stage: "pc-send-init", ok: false, error: String((err as Error)?.message ?? err) }, { src: "pc-send" });
+    }
+  }
 }
 
 const autoCfg: AutoChatConfig = {
@@ -639,7 +689,61 @@ async function sendReply(
   return exclusive("send", () => sendReplyInner(chat, kind), 90000);
 }
 
+/**
+ * v7.0：PC 优先的文本发送入口。
+ *
+ * 第一版灰度范围故意很小：只接管「单段、无引用、无显式/推断表情」的纯文本；
+ * 其他情况完全走原来的手机路径（行为不变）。调用方已经持有 send 互斥锁，
+ * 这里的手机兜底直接调 sendReplyInnerPhone，不再重复拿锁。
+ */
 async function sendReplyInner(
+  chat: string,
+  kind: ReplyKind,
+): Promise<{ ok: boolean; reason?: string; textSent?: boolean; stickerSent?: boolean; mood?: string }> {
+  const text = (kind.text ?? "").trim();
+  const quoteText = String(kind.quoteText ?? "").trim();
+  const pcEligibleBase = Boolean(pcSendRig) && pcSendMode !== "phone" && text.length > 0 && quoteText.length === 0 && kind.stickerMood === undefined;
+  if (pcEligibleBase && pcSendRig) {
+    const segments = splitReplySegments(text, {
+      ...(replyCfg.segmentsMax > 0 ? { maxSegments: replyCfg.segmentsMax } : { maxSegments: 0 }),
+    });
+    const inferredMood = replyCfg.stickerFallback ? inferMood(text) : undefined;
+    if (segments.length === 1 && inferredMood === undefined) {
+      let baseline: PcSendBaseline | null = null;
+      const rig = pcSendRig;
+      const pcTextSender: PcTextSender = {
+        sendText: async (c, t) => {
+          baseline = await rig.dbVerifier.snapshot(c);
+          const uiSender = new PcWechatTextSender({
+            ui: rig.winUi,
+            ocr: rig.titleOcr,
+            workDir: pcShotsDir,
+            verifySent: async () => (baseline ? await rig.dbVerifier.verify(baseline, t) : "unknown"),
+            log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "pc-send" }),
+          });
+          return uiSender.sendText(c, t);
+        },
+      };
+      const routed = await sendTextWithFallback({
+        chat,
+        text,
+        mode: pcSendMode,
+        pc: pcTextSender,
+        phone: () => sendReplyInnerPhone(chat, kind),
+        verifyByPcDb: async () => (baseline ? await rig.dbVerifier.verify(baseline, text) : "unknown"),
+        log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "pc-send" }),
+      });
+      return {
+        ok: routed.ok,
+        ...(routed.reason ? { reason: routed.reason } : {}),
+        textSent: Boolean(routed.textSent),
+      };
+    }
+  }
+  return sendReplyInnerPhone(chat, kind);
+}
+
+async function sendReplyInnerPhone(
   chat: string,
   kind: ReplyKind,
 ): Promise<{ ok: boolean; reason?: string; textSent?: boolean; stickerSent?: boolean; mood?: string }> {
