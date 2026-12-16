@@ -343,6 +343,8 @@ test("AutoChat/PC：群聊没 @ 的 needsJudgment 原样交给 handoff，不自�
     log,
     config: {
       // 合并窗口关掉：这个用例只看 judge 是否放行
+      // 这个用例只验证 judge 放行，简报条数门槛调成 1
+      briefing: { minNewMessages: 1, minGapMs: 0 },
       policy: { quietHours: null, whitelist: [], groupStrategy: "judge", mergeWindowMs: 0 },
       pc: { mode: "auto" },
     },

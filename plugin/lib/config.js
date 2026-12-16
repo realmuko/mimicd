@@ -31,6 +31,13 @@ export const DEFAULT_CONFIG = {
      */
     chatSessions: {},
     intervalMs: 8000,
+    /** v6.1：待办里有图片时，唤醒前先自动读最后一张，把描述塞进提示词 */
+    autoReadImage: true,
+    /** 自动识图超时（毫秒） */
+    autoImageTimeoutMs: 45000,
+    /** v6.1：待办里有链接/文章时，唤醒前先读标题/正文 */
+    autoReadLink: true,
+    autoLinkTimeoutMs: 60000,
   },
   tools: {
     enabled: true,
@@ -103,6 +110,14 @@ export function mergeConfig(base, patch = {}) {
         if (Object.keys(map).length >= 30) break;
       }
       out.bridge.chatSessions = map;
+    }
+    if (b.autoReadImage !== undefined) out.bridge.autoReadImage = b.autoReadImage !== false;
+    if (b.autoImageTimeoutMs !== undefined) {
+      out.bridge.autoImageTimeoutMs = clampInt(b.autoImageTimeoutMs, 5000, 90000, out.bridge.autoImageTimeoutMs);
+    }
+    if (b.autoReadLink !== undefined) out.bridge.autoReadLink = b.autoReadLink !== false;
+    if (b.autoLinkTimeoutMs !== undefined) {
+      out.bridge.autoLinkTimeoutMs = clampInt(b.autoLinkTimeoutMs, 5000, 120000, out.bridge.autoLinkTimeoutMs);
     }
     if (b.intervalMs !== undefined) {
       out.bridge.intervalMs = clampInt(b.intervalMs, 2000, 120000, out.bridge.intervalMs);

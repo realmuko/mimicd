@@ -9,7 +9,56 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
+import type { DbMemory, DbMessage, DbReplyInput, DbSilenceInput, DbTopic } from "../db/store.ts";
+
 export type Side = "me" | "other" | "unknown";
+
+/**
+ * 数据层端口（v6 Phase 0）：世界模型只依赖这几个方法，具体实现是 src/db/store.ts。
+ *
+ * 用端口而不是直接 import MimicdDb，有两个原因：
+ *  1. 没开 DB（默认关 / 打开失败）时 World 必须原样退回 JSON 行为，测试也不用起文件；
+ *  2. 只暴露真正用到的能力，防止 DB 悄悄变成第二个「行为真源」。
+ */
+export interface WorldDbPort {
+  recentSeen(chatId: string, opts: { limit: number; since: number }): DbMessage[];
+  recentMessages(chatId: string, limit: number): DbMessage[];
+  insertMessages(chatId: string, messages: DbMessage[]): number;
+  touchMessage(chatId: string, id: string, at: number): void;
+  maxMessageAt(chatId: string): number;
+  upsertChat?(chat: { id: string; name?: string; kind?: string; updatedAt?: number }): void;
+  insertReply(reply: DbReplyInput): string;
+  insertSilence(silence: DbSilenceInput): string;
+  recentReplies?(chatId: string, since: number, until?: number): Array<{ sentAt: number }>;
+  countMessages?(chatId?: string): number;
+  replaceTopics?(chatId: string, topics: DbTopic[]): void;
+  listTopics?(chatId: string, opts?: { status?: string; limit?: number }): DbTopic[];
+  searchMessages?(chatId: string, keywords: string[], opts?: { limit?: number; before?: number }): DbMessage[];
+  messagesAfter?(chatId: string, after: number, until: number, limit?: number): DbMessage[];
+  unscoredReplies?(since: number, limit?: number): Array<{ id: string; chatId: string; text?: string; sentAt: number }>;
+  insertOutcome?(outcome: { replyId: string; features: unknown; score: number; computedAt: number; detail?: string }): void;
+  listSilences?(opts: { chatId?: string; since?: number; unscored?: boolean; limit?: number }): Array<{
+    id: string;
+    chatId: string;
+    stage: "engine_gate" | "model_skip";
+    createdAt: number;
+  }>;
+  setSilenceOutcome?(id: string, outcome: string, at?: number): boolean;
+  reclassifyGateSilences?(at?: number): number;
+  upsertMemory?(memory: Omit<DbMemory, "id" | "updatedAt"> & { id?: string; updatedAt?: number }): string;
+  listMemories?(chatId: string, opts?: { kind?: string; limit?: number }): DbMemory[];
+  countMemories?(chatId?: string): number;
+  insertFeedback?(feedback: {
+    id?: string;
+    replyId?: string;
+    signal: number;
+    label?: string;
+    note?: string;
+    source?: string;
+    weight?: number;
+    createdAt?: number;
+  }): string;
+}
 
 export interface SeenMessage {
   /** chat + 谁说的 + 文本 + 位置桶的哈希（稳定：同一句话不会因为读它的时候不同就换 id） */
@@ -83,6 +132,18 @@ export interface ChatState {
   topic?: string;
   /** 4.2 会话状态：我想说但这次没说的（下次接着） */
   wantToSay?: string;
+  /**
+   * v6 Phase 1：上一次「简报」的时间。有新消息、且距它 ≥ briefing.minGapMs 才叫醒主模型；
+   * 一次简报 = 一次唤醒，不再每条消息一个待办。持久化在 world.json 里，重启不清零。
+   */
+  lastBriefingAt?: number;
+  /** v6.1：最近一小时的简报时间（每会话每小时上限用；只留最近 20 个） */
+  briefingTimes?: number[];
+  /** v6.1：多话题跟踪处理到哪条消息（避免每拍重复归类） */
+  topicsProcessedAt?: number;
+  /** v6.1：上一次用模型给话题命名的时间 / 来源 */
+  topicsLabeledAt?: number;
+  topicsSource?: "llm" | "rule";
 }
 
 export interface WorldSnapshot {
@@ -100,6 +161,11 @@ export interface WorldOptions {
    * 太短：读过的消息被微信清掉未读后重进会话，整屏会重新读一遍，两分钟后就又「新」了。
    */
   dedupeWindowMs?: number;
+  /**
+   * v6 Phase 0：SQLite 镜像。给了之后 messages 双写、去重池与最近消息改读 DB；
+   * 不给（默认）时行为与 v5 逐字一致，测试和「DB 没开」的环境都不受影响。
+   */
+  db?: WorldDbPort;
 }
 
 /** 去重窗口默认 30 分钟（旧插件真机验证过的值） */
@@ -118,6 +184,7 @@ export class World {
   readonly #file?: string;
   readonly #history: number;
   readonly #dedupeWindowMs: number;
+  readonly #db?: WorldDbPort;
   #chats: Record<string, ChatState> = {};
   #updatedAt = 0;
 
@@ -125,6 +192,12 @@ export class World {
     this.#file = opts.file;
     this.#history = opts.history ?? 40;
     this.#dedupeWindowMs = opts.dedupeWindowMs ?? DEFAULT_DEDUPE_WINDOW_MS;
+    this.#db = opts.db;
+  }
+
+  /** 数据层是否启用（/health 与灰度核对用） */
+  get dbEnabled(): boolean {
+    return Boolean(this.#db);
   }
 
   load(): void {
@@ -136,6 +209,19 @@ export class World {
     } catch {
       // 坏文件就当没有，不要让监控起不来
       this.#chats = {};
+    }
+    // DB 晚于 JSON 启用时，把 JSON 里还在的最近 seen 补写进库：
+    // 1) 让「开库后重启不会再回历史消息」立刻生效；2) db-check 对账不再把老历史当缺口。
+    if (this.#db) {
+      for (const state of Object.values(this.#chats)) {
+        try {
+          this.#db.upsertChat?.({ id: state.name, name: state.name, kind: state.kind, updatedAt: Date.now() });
+          const rows = (state.seen ?? []).map(toDbMessage);
+          if (rows.length > 0) this.#db.insertMessages(state.name, rows);
+        } catch {
+          /* 补写失败不影响启动 */
+        }
+      }
     }
   }
 
@@ -192,6 +278,12 @@ export class World {
       delete next.kind;
     }
     Object.assign(state, next);
+    // 镜像会话元数据（chats 表）：只用于观测/对账，读路径暂时不依赖它
+    try {
+      this.#db?.upsertChat?.({ id: name, name, kind: state.kind, updatedAt: Date.now() });
+    } catch {
+      /* 镜像失败不影响判断 */
+    }
     return state;
   }
 
@@ -229,9 +321,11 @@ export class World {
     // 这样既能吸收「同一屏被重复 OCR」，又不会把新出现的第二句「哈哈」吃掉。
     // 用「打勾」而不是计数表：sender 可能这一拍没读到、下一拍才读到（dm 升群就是这种情况），
     // 计数表要求键完全一致会把整屏老消息又当成新消息。
-    const pool = state.seen
-      .filter((m) => now - seenAt(m) <= windowMs)
-      .map((m) => ({ m, used: false }));
+    //
+    // v6：开了 DB 就从库里读去重池 —— 引擎重启后 JSON 里没有 seen，但库里还有，
+    // 同一批历史消息不会再被当成新消息（这就是「去重靠唯一约束、重启不丢」）。
+    // 关 DB 时仍然用内存里的 seen，行为和 v5 一字不差。
+    const pool = this.#dedupePool(name, state, now, windowMs);
     const recentSeen: SeenMessage[] = pool.map((p) => p.m);
 
     // ② 发言时刻快照：只有 20 分钟内有效（旧插件 preSend 同窗口）
@@ -244,6 +338,18 @@ export class World {
     // 同一屏里完全相同的重复条目才用 seq 消解（id 本身不含时间，重复读同一屏 id 不变）
     const seqOf = new Map<string, number>();
     const senders = new Set<string>();
+    /** 这一拍要双写进 DB 的消息（新增的 + 只有快照认回来的老消息） */
+    const persist: SeenMessage[] = [];
+    /** DB 池里的对象只用于比较；续窗口要单独 UPDATE，不能只改内存 */
+    const touched = new Set<string>();
+
+    if (this.#db) {
+      try {
+        this.#db.upsertChat?.({ id: name, name, kind: state.kind, updatedAt: now });
+      } catch {
+        /* 镜像失败不影响判断 */
+      }
+    }
 
     for (const msg of incoming) {
       if (!msg || !msg.text) continue;
@@ -263,6 +369,7 @@ export class World {
         // 同一条消息又读到一次：不算新，但续一下去重窗口（屏幕上挂着就一直别当新的）
         hit.used = true;
         hit.m.lastSeenAt = now;
+        touched.add(hit.m.id);
         continue;
       }
 
@@ -275,6 +382,7 @@ export class World {
       if (snapshotTexts.length > 0 && (baseId === state.preReplyTailId || snapshotTexts.some((t) => sameText(t, msg.text)))) {
         const old = remember(state, msg, baseId, now, seqOf);
         recentSeen.push(old);
+        persist.push(old);
         continue;
       }
 
@@ -291,16 +399,29 @@ export class World {
       );
       if (fuzzy) {
         fuzzy.lastSeenAt = now;
+        touched.add(fuzzy.id);
         continue;
       }
 
       const seenMsg = remember(state, msg, baseId, now, seqOf);
       added.push(seenMsg);
+      persist.push(seenMsg);
       // 同一屏里后面的行也要能和刚才这条比（同一条消息的两个 OCR 变体只算一条）
       recentSeen.push(seenMsg);
       state.lastText = msg.text;
       state.lastFrom = msg.from;
       state.lastSeenAt = now;
+    }
+
+    // 双写：新增的消息 + 快照认回来的老消息；命中的只续 last_seen_at。
+    // 写库失败不能拖垮 tick —— Phase 0 里 DB 是镜像，JSON 仍是行为真源。
+    if (this.#db) {
+      try {
+        if (persist.length > 0) this.#db.insertMessages(name, persist.map(toDbMessage));
+        for (const id of touched) this.#db.touchMessage(name, id, now);
+      } catch {
+        /* 镜像失败：下一拍会再试，去重池退回 JSON 由调用方决定（这里不静默改行为） */
+      }
     }
 
     // 判群的第二层线索：一屏里有两个以上不同发送者 → 这是群。
@@ -311,6 +432,33 @@ export class World {
       state.seen = state.seen.slice(-this.#history);
     }
     return added;
+  }
+
+  /**
+   * 去重池：DB 优先（重启不丢），没开 DB 或读失败时退回内存里的 seen。
+   * 返回的数组顺序 = 发现顺序（升序），和 v5 的 state.seen 一致。
+   */
+  #dedupePool(name: string, state: ChatState, now: number, windowMs: number): Array<{ m: SeenMessage; used: boolean }> {
+    if (this.#db) {
+      try {
+        const rows = this.#db.recentSeen(name, { limit: this.#history, since: now - windowMs });
+        const pool = new Map<string, SeenMessage>();
+        for (const r of rows) pool.set(r.id, fromDbMessage(r));
+        // 第一次开 DB（或上一拍写库失败）时，JSON 里还在窗口内的 seen 要补进去 ——
+        // 否则「切 DB 那一刻屏幕上的消息」会在下次重启后被当成新消息。
+        const backfill: SeenMessage[] = [];
+        for (const m of state.seen) {
+          if (now - seenAt(m) > windowMs || pool.has(m.id)) continue;
+          pool.set(m.id, m);
+          backfill.push(m);
+        }
+        if (backfill.length > 0) this.#db.insertMessages(name, backfill.map(toDbMessage));
+        if (pool.size > 0) return [...pool.values()].map((m) => ({ m, used: false }));
+      } catch {
+        /* 读/补写失败退回内存，别让整个 tick 挂掉 */
+      }
+    }
+    return state.seen.filter((m) => now - seenAt(m) <= windowMs).map((m) => ({ m, used: false }));
   }
 
   /**
@@ -357,7 +505,13 @@ export class World {
     return state.talkBudget;
   }
 
-  markReplied(name: string, messageId: string | undefined, now = Date.now(), replyText?: string): void {
+  markReplied(
+    name: string,
+    messageId: string | undefined,
+    now = Date.now(),
+    replyText?: string,
+    meta: { sticker?: string; result?: string } = {},
+  ): void {
     const state = this.chat(name);
     if (messageId) state.repliedTo = messageId;
     state.replies.push(now);
@@ -374,7 +528,271 @@ export class World {
       state.ownReplies = [...(state.ownReplies ?? []), { text: said, at: now }]
         .filter((r) => now - r.at <= 24 * 60 * 60 * 1000)
         .slice(-30);
+      this.noteTopicSelfReply(name, said, now);
     }
+    // 双写 replies：只记真正发出去的那条（表情单独发时 replyText 是 `[表情:xx]` 的记账串）。
+    try {
+      this.#db?.insertReply({
+        chatId: name,
+        ...(messageId ? { msgId: messageId } : {}),
+        ...(said ? { text: said } : {}),
+        ...(meta.sticker ? { sticker: meta.sticker } : {}),
+        sentAt: now,
+        result: meta.result ?? "sent",
+      });
+    } catch {
+      /* 镜像失败不影响发送结果 */
+    }
+  }
+
+  /**
+   * v6 Phase 0.4：写一条沉默日志（engine_gate / model_skip）。
+   *
+   * 幂等：id 由「会话 + 阶段 + 原因 + 触发消息 + 5 分钟桶」算哈希 —— 4 秒一拍时
+   * 同一批消息、同一个原因只会落一条，不会把库刷爆。返回 id；没开 DB 返回 null。
+   */
+  addSilence(input: {
+    chat: string;
+    stage: "engine_gate" | "model_skip";
+    ruleReason?: string;
+    thought?: string;
+    triggerMsgIds?: string[];
+    windowStart?: number;
+    windowEnd?: number;
+    createdAt?: number;
+    /** 覆盖幂等桶（测试/补写历史用）；默认 5 分钟 */
+    bucketMs?: number;
+  }): string | null {
+    if (!this.#db) return null;
+    const now = input.createdAt ?? Date.now();
+    const bucketMs = Math.max(1, input.bucketMs ?? 5 * 60 * 1000);
+    const bucket = Math.floor(now / bucketMs) * bucketMs;
+    const ids = (input.triggerMsgIds ?? []).map(String).filter(Boolean).slice(-20);
+    const id = createHash("sha1")
+      .update(
+        [
+          input.chat,
+          input.stage,
+          input.ruleReason ?? "",
+          input.thought ?? "",
+          ids.join(","),
+          String(bucket),
+        ].join("|"),
+      )
+      .digest("hex")
+      .slice(0, 24);
+    try {
+      this.#db.insertSilence({
+        id,
+        chatId: input.chat,
+        stage: input.stage,
+        ...(input.ruleReason ? { ruleReason: input.ruleReason.slice(0, 200) } : {}),
+        ...(input.thought ? { thought: input.thought.slice(0, 30) } : {}),
+        ...(ids.length > 0 ? { triggerMsgIds: ids } : {}),
+        windowStart: input.windowStart ?? now,
+        windowEnd: input.windowEnd ?? now,
+        createdAt: now,
+      });
+      return id;
+    } catch {
+      /* 镜像失败不影响决策 */
+      return null;
+    }
+  }
+
+  /** v6.1：多话题卡（DB 里的 active 话题，按最近活跃排序）。没开 DB 返回空。 */
+  loadTopics(name: string, limit = 8): DbTopic[] {
+    try {
+      return this.#db?.listTopics?.(name, { status: "active", limit }) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** 所有话题（含已结束的旧话题），用于「旧话题被重新提起」的匹配/检索。 */
+  loadTopicsAll(name: string, limit = 30): DbTopic[] {
+    try {
+      return this.#db?.listTopics?.(name, { limit }) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** 按关键词回查旧消息（旧话题重新被提及时，给模型补上下文）。 */
+  searchMessages(name: string, keywords: string[], limit = 4, before?: number): DbMessage[] {
+    try {
+      return this.#db?.searchMessages?.(name, keywords, { limit, ...(before ? { before } : {}) }) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** 整份替换会话的话题卡（引擎是唯一写者）。 */
+  saveTopics(name: string, topics: DbTopic[]): void {
+    try {
+      this.#db?.replaceTopics?.(name, topics);
+    } catch {
+      /* 话题写失败不能拖垮 tick */
+    }
+  }
+
+  /**
+   * v6.1：她刚发了一句 —— 把这句话记到最近的话题上。
+   * 如果这话题是她自己开的，10 分钟没人接就设 followUpAt，后续用来提醒「补上」。
+   */
+  noteTopicSelfReply(name: string, text: string, now = Date.now(), followUpMs = 10 * 60_000): void {
+    try {
+      const topics = this.loadTopics(name, 8);
+      if (topics.length === 0) return;
+      const words = (String(text).match(/[\u4e00-\u9fa5]{2,6}|[A-Za-z0-9]{2,}/g) ?? []).filter((w) => w.length >= 2);
+      let best: DbTopic | undefined;
+      let bestScore = -1;
+      for (const t of topics) {
+        const overlap = words.filter((w) => t.keywords.some((k) => k.includes(w) || w.includes(k))).length;
+        if (overlap > bestScore) {
+          bestScore = overlap;
+          best = t;
+        }
+      }
+      best ??= topics[0];
+      if (!best) return;
+      best.selfInvolved = true;
+      best.lastSelfAt = now;
+      if (best.selfStarted) best.followUpAt = now + followUpMs;
+      this.saveTopics(name, topics);
+    } catch {
+      /* 话题记账失败不影响发送 */
+    }
+  }
+
+  /** v6.1：这一轮已经把 active 话题放进简报；记 lastBriefedAt，并清掉已提醒过的 followUp。 */
+  markTopicsBriefed(name: string, now = Date.now()): void {
+    try {
+      const topics = this.loadTopics(name, 8);
+      if (topics.length === 0) return;
+      for (const t of topics) {
+        t.lastBriefedAt = now;
+        t.followUpAt = 0;
+      }
+      this.saveTopics(name, topics);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // v6 Phase 0.5：回复评分（outcomes / feedback）
+  // ---------------------------------------------------------------------------
+
+  unscoredSilences(since: number, limit = 20): Array<{
+    id: string;
+    chatId: string;
+    stage: "engine_gate" | "model_skip";
+    createdAt: number;
+  }> {
+    try {
+      return this.#db?.listSilences?.({ since, unscored: true, limit }) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  reclassifyGateSilences(at = Date.now()): number {
+    try {
+      return this.#db?.reclassifyGateSilences?.(at) ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  recordSilenceOutcome(id: string, outcome: string, at = Date.now()): void {
+    try {
+      this.#db?.setSilenceOutcome?.(id, outcome, at);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  unscoredReplies(since: number, limit = 20): Array<{ id: string; chatId: string; text?: string; sentAt: number }> {
+    try {
+      return this.#db?.unscoredReplies?.(since, limit) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  messagesAfter(chatId: string, after: number, until: number, limit = 30): DbMessage[] {
+    try {
+      return this.#db?.messagesAfter?.(chatId, after, until, limit) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  recordOutcome(outcome: { replyId: string; features: unknown; score: number; computedAt: number; detail?: string }): void {
+    try {
+      this.#db?.insertOutcome?.(outcome);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  recordFeedback(feedback: {
+    id?: string;
+    replyId?: string;
+    signal: number;
+    label?: string;
+    note?: string;
+    source?: string;
+    weight?: number;
+    createdAt?: number;
+  }): void {
+    try {
+      this.#db?.insertFeedback?.(feedback);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** v6 Phase 0.2：把 JSON 记忆镜像进 DB（同一 subject/key 覆盖）。 */
+  recordMemory(memory: Omit<DbMemory, "id" | "updatedAt"> & { id?: string; updatedAt?: number }): void {
+    try {
+      this.#db?.upsertMemory?.(memory);
+    } catch {
+      /* 镜像失败不影响聊天 */
+    }
+  }
+
+  listMemories(chat: string, kind?: string, limit = 50): DbMemory[] {
+    try {
+      return this.#db?.listMemories?.(chat, { ...(kind ? { kind } : {}), limit }) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** 这个会话的数据层消息条数（没开 DB 返回 0）；灰度对账用。 */
+  messageCount(name?: string): number {
+    try {
+      return this.#db?.countMessages?.(name) ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * 水位：这个会话见过的最大消息时间，取 JSON 记忆与 DB 的最大值。
+   * PC 库本来就带 at，v6 起用 `messages.at` 代替手写 watermarkAt（重启也不回退）。
+   */
+  watermark(name: string): number {
+    const fromJson = this.chat(name).watermarkAt ?? 0;
+    let fromDb = 0;
+    try {
+      fromDb = this.#db?.maxMessageAt(name) ?? 0;
+    } catch {
+      fromDb = 0;
+    }
+    return Math.max(fromJson, fromDb, 0);
   }
 
   /** 把这一拍没处理掉的消息攒起来（冷却/合并窗口/静默期）。按 id 幂等，重复入队不会翻倍。 */
@@ -432,8 +850,21 @@ export class World {
       .map((c) => ({ name: c.name, count: c.unsent!.length }));
   }
 
-  /** 该会话最近的对话（给脑子看上下文），按屏幕顺序。 */
+  /**
+   * 该会话最近的对话（给脑子看上下文），按消息先后。
+   *
+   * v6：开了 DB 就直接查 messages —— 不再依赖「这一跑里读到过什么」。
+   * 重启后/欠账批次里也能拿到正确顺序的最近消息，且和去重池是同一份数据。
+   */
   context(name: string, limit = 12): SeenMessage[] {
+    if (this.#db) {
+      try {
+        const rows = this.#db.recentMessages(name, limit);
+        if (rows.length > 0) return rows.map(fromDbMessage);
+      } catch {
+        /* 读失败退回 JSON */
+      }
+    }
     return this.chat(name).seen.slice(-limit);
   }
 
@@ -465,6 +896,44 @@ function remember(
   };
   state.seen.push(seenMsg);
   return seenMsg;
+}
+
+/** SeenMessage → DB 行（双写用）。PC 路径的 y 就是 localId，顺便写进 server_id 做唯一约束。 */
+function toDbMessage(m: SeenMessage): DbMessage {
+  const isPc = m.source === "pc" && Number.isFinite(m.y);
+  return {
+    id: m.id,
+    text: m.text,
+    fromMe: m.from === "me",
+    ...(m.sender ? { senderName: m.sender } : {}),
+    ...(typeof m.at === "number" && m.at > 0 ? { at: m.at } : {}),
+    source: m.source,
+    hash: textHash(m.text),
+    firstSeenAt: m.firstSeenAt,
+    ...(m.lastSeenAt !== undefined ? { lastSeenAt: m.lastSeenAt } : {}),
+    ...(isPc ? { localId: m.y, serverId: `pc:${m.y}` } : {}),
+  };
+}
+
+/** DB 行 → SeenMessage（读路径用）。DB 不存屏幕坐标，y 只作占位。 */
+function fromDbMessage(r: DbMessage): SeenMessage {
+  const source: SeenMessage["source"] = r.source === "copy" || r.source === "pc" ? r.source : "ocr";
+  return {
+    id: r.id,
+    text: r.text,
+    from: r.fromMe ? "me" : "other",
+    ...(r.senderName ? { sender: r.senderName } : {}),
+    ...(typeof r.at === "number" && r.at > 0 ? { at: r.at } : {}),
+    source,
+    y: typeof r.localId === "number" ? r.localId : 0,
+    firstSeenAt: r.firstSeenAt,
+    ...(r.lastSeenAt !== undefined ? { lastSeenAt: r.lastSeenAt } : {}),
+  };
+}
+
+/** 规范化文本哈希（对账/模糊用；不含位置，所以会撞——别拿它当主键）。 */
+function textHash(text: string): string {
+  return createHash("sha1").update(normText(text)).digest("hex").slice(0, 16);
 }
 
 function seenAt(m: SeenMessage): number {

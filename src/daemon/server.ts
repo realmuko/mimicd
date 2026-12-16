@@ -101,6 +101,8 @@ export interface DaemonDeps {
   perChatCooldownMs?: number;
   /** /pending/skip 之后的短冷却（毫秒），默认 5 分钟 */
   skipCooldownMs?: number;
+  /** 最后一条消息超过这么久（毫秒）就用引用回复；0=关 */
+  quoteAfterMs?: number;
   /**
    * 交接回复写回世界之后的可选钩子（装配处接：落盘、记账、同步 pending 等）。
    * 回写本身在 server 里做完了；这个回调只是给 Lead 留的扩展点。
@@ -111,6 +113,11 @@ export interface DaemonDeps {
   token?: string;
   /** 单条回复字符上限（计划校验用） */
   maxReplyChars?: number;
+  /**
+   * v6 Phase 0：数据层。给了就在 /health 里报镜像条数（灰度对账第一眼）；
+   * 没开 / 打开失败时传 `{ error }` 说明原因，别让「没数据」看起来像「都正常」。
+   */
+  db?: { stats?: () => unknown; error?: string };
 }
 
 export interface DaemonServer {
@@ -176,6 +183,12 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
         // v4.0：这一轮到底在用 PC 本地库还是截图 OCR，以及 PC 数据源的健康情况。
         // 没有它的话，PC 悄悄退回 OCR 时人只能从事件流里猜。
         source: sourceView(deps.auto),
+        // v6 Phase 0：数据层是否启用、镜像里现在有多少行。打开失败时给 error。
+        db: deps.db
+          ? deps.db.error
+            ? { ok: false, error: deps.db.error }
+            : { ok: true, ...(deps.db.stats ? { stats: deps.db.stats() } : {}) }
+          : { ok: false, disabled: true },
         run: deps.eventLog.run,
       });
     }
@@ -314,6 +327,14 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
       return send(200, { ok: true, item });
     }
 
+    if (req.method === "POST" && url.pathname === "/pending/wake") {
+      if (!deps.pending) return send(400, { ok: false, error: "未开启交接模式" });
+      const body = await readJson(req);
+      const id = String(body["id"] ?? "");
+      const ok = deps.pending.markWoken(id);
+      return send(ok ? 200 : 404, { ok });
+    }
+
     if (req.method === "POST" && url.pathname === "/pending/reply") {
       if (!deps.pending) return send(400, { ok: false, error: "未开启交接模式" });
       if (!deps.sendReply) return send(400, { ok: false, error: "没有配置发送器" });
@@ -327,7 +348,17 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
         deps.pending.release(id);
         return send(400, { ok: false, error: "text 或 stickerMood 至少给一个" });
       }
+      // 隔得久的消息用「引用」回复：手机端长按气泡选引用（wechat.send_quote）
+      const quoteAfterMs = deps.quoteAfterMs ?? 0;
+      const lastOther = [...item.messages].reverse().find((m) => m.from === "other" && m.text && !m.text.startsWith("["));
+      const lastOtherAt = Number((lastOther as { at?: number } | undefined)?.at ?? item.createdAt);
+      const shouldQuote =
+        body["quote"] !== false &&
+        quoteAfterMs > 0 &&
+        !!lastOther?.text &&
+        Date.now() - lastOtherAt >= quoteAfterMs;
       const kind = {
+        ...(shouldQuote ? { quoteText: lastOther!.text } : {}),
         ...(text ? { text } : {}),
         ...(stickerMood !== undefined ? { stickerMood } : {}),
       };
@@ -367,7 +398,9 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
       const now = Date.now();
       try {
         const lastOtherId = latestOtherMessageId(deps.world, item);
-        deps.world.markReplied(item.chat, lastOtherId, now, sentText);
+        deps.world.markReplied(item.chat, lastOtherId, now, sentText, {
+          ...(stickerSent && (result.mood ?? stickerMood) ? { sticker: String(result.mood ?? stickerMood) } : {}),
+        });
         deps.world.patch(item.chat, { cooldownUntil: now + (deps.perChatCooldownMs ?? DEFAULT_HANDOFF_COOLDOWN_MS) });
         // 回过的消息要从待补发队列里删掉：不清的话下一拍又当欠账捞出来问一遍 ——
         // 真机上同一个群的 9 条刚回完，下一轮又「补发 9 条」跑去问主模型。
@@ -450,6 +483,15 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
         deps.pending.finish(id, "(skip)");
         deps.eventLog.append("intent.skipped", { chat: item.chat, id, reason: plan.reason ?? "这一轮不说" }, { src: "handoff" });
         const now = Date.now();
+        // v6 Phase 0.4：模型层 skip 也要留痕（silences.stage=model_skip），和引擎 gate 分开统计
+        deps.world.addSilence({
+          chat: item.chat,
+          stage: "model_skip",
+          thought: String(plan.reason ?? "这一轮不说"),
+          windowStart: item.createdAt,
+          windowEnd: now,
+          createdAt: now,
+        });
         try {
           deps.world.patch(item.chat, { cooldownUntil: now + (deps.skipCooldownMs ?? DEFAULT_SKIP_COOLDOWN_MS) });
           clearHandled(deps.world, item.chat, item.messages);
@@ -498,7 +540,11 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
       const now = Date.now();
       try {
         const lastOtherId = latestOtherMessageId(deps.world, item);
-        deps.world.markReplied(item.chat, lastOtherId, now, sent[sent.length - 1]);
+        const lastPart = plan.messages[plan.messages.length - 1];
+        deps.world.markReplied(item.chat, lastOtherId, now, sent[sent.length - 1], {
+          ...(lastPart?.stickerMood ? { sticker: lastPart.stickerMood } : {}),
+          result: sent.length === plan.messages.length ? "sent" : "partial",
+        });
         deps.world.patch(item.chat, {
           cooldownUntil: now + (deps.perChatCooldownMs ?? DEFAULT_HANDOFF_COOLDOWN_MS),
           ...(plan.topic ? { topic: plan.topic } : {}),
@@ -539,6 +585,14 @@ async function handle(req: IncomingMessage, res: ServerResponse, deps: DaemonDep
       const item = deps.pending?.skip(id);
       if (item) {
         deps.eventLog.append("intent.skipped", { chat: item.chat, id, reason }, { src: "handoff" });
+        // v6 Phase 0.4：模型层 skip（wechat_skip_pending 带 reason）→ silences(stage=model_skip)
+        deps.world.addSilence({
+          chat: item.chat,
+          stage: "model_skip",
+          thought: reason || "（没给理由）",
+          windowStart: item.createdAt,
+          windowEnd: Date.now(),
+        });
         // 「这条不接」也要挂一个短冷却：否则下一拍又扫到同一条未读，再来问一遍主模型，
         // 事件流里就是同一个会话每分钟被叫醒一次（旧插件 wakeCooldown 的意义）。
         const now = Date.now();

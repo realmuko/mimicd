@@ -1,0 +1,76 @@
+{
+  "id": "wechat.send_quote",
+  "version": 1,
+  "title": "引用一条旧消息并回复",
+  "page": "chat",
+  "intent": "reply",
+  "params": {
+    "quote": {
+      "type": "string",
+      "desc": "要引用的原消息（取其中一段文字）"
+    },
+    "text": {
+      "type": "string",
+      "desc": "要发的正文"
+    }
+  },
+  "pre": [
+    {
+      "kind": "element",
+      "value": "chat.input_bar",
+      "message": "看不到输入栏"
+    }
+  ],
+  "steps": [
+    {
+      "op": "act.close_panel",
+      "optional": true
+    },
+    {
+      "op": "wait.element",
+      "args": {
+        "what": "chat",
+        "timeoutMs": 3000
+      }
+    },
+    {
+      "op": "act.quote_text",
+      "args": {
+        "text": "$quote",
+        "maxScrolls": 3
+      }
+    },
+    {
+      "op": "act.type",
+      "args": {
+        "text": "$text"
+      }
+    },
+    {
+      "op": "act.send_current_text",
+      "args": {
+        "text": "$text"
+      }
+    },
+    {
+      "op": "wait.stable",
+      "args": {
+        "frames": 2,
+        "timeoutMs": 9000
+      }
+    }
+  ],
+  "post": [
+    {
+      "kind": "page",
+      "value": "chat",
+      "message": "发完不在会话页了"
+    }
+  ],
+  "budget": {
+    "maxSteps": 10,
+    "maxMs": 45000
+  },
+  "idempotency": "unsafe",
+  "dryRun": "supported"
+}

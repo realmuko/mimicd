@@ -11,7 +11,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export type FactKind = "trait" | "state" | "event" | "relation";
@@ -86,6 +86,25 @@ export class MemoryStore {
 
   get dir(): string {
     return this.#dir;
+  }
+
+  /** 列出这个记忆目录里已有的会话（用文件内的 chat 字段，避免用文件名反推）。 */
+  listChats(): string[] {
+    try {
+      const out = new Set<string>();
+      for (const name of readdirSync(this.#dir)) {
+        if (!name.endsWith(".json")) continue;
+        try {
+          const raw = JSON.parse(readFileSync(`${this.#dir}/${name}`, "utf8")) as { chat?: string };
+          if (raw?.chat) out.add(String(raw.chat));
+        } catch {
+          /* 坏文件跳过 */
+        }
+      }
+      return [...out];
+    } catch {
+      return [];
+    }
   }
 
   load(chat: string): ChatMemory {

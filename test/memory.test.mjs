@@ -181,3 +181,13 @@ test("noteMemory：事实必须有原话（防把比喻当事实），话题摘�
   assert.ok(thread?.summary?.includes("泰坦尼克"), "话题摘要要能说出比喻背后的意思");
   assert.ok(!mem.facts.some((f) => f.value === "不撞冰山不掉头"), "比喻不能当事实入库");
 });
+
+test("MemoryStore：listChats 能扫出已有记忆文件（DB 镜像回填用）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mem-list-"));
+  const store = new MemoryStore(dir);
+  store.addFacts("测试群甲", [
+    { subject: "阿瓜", key: "工作", value: "做后端", kind: "state", validFrom: T, confidence: 0.8 },
+  ]);
+  store.save("测试群甲");
+  assert.deepEqual(new MemoryStore(dir).listChats(), ["测试群甲"]);
+});

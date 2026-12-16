@@ -45,3 +45,14 @@ test("renderStyleLearn：画像 + 实录都进文本", () => {
   assert.match(text, /这个群说话的样子/);
   assert.match(text, /群友是这么接话的/);
 });
+
+test("buildPairs：同一个人连发的第二条不当成接话（防止学成复读/独白）", () => {
+  const rows = [
+    { from: "other", text: "今天真热", sender: "阿瓜", at: 1 },
+    { from: "other", text: "热死了", sender: "阿瓜", at: 2 },
+    { from: "other", text: "开空调吧", sender: "小李", at: 3 },
+  ];
+  const pairs = buildPairs(rows, { max: 20 });
+  assert.ok(pairs.every((p) => p.reply !== "热死了"), "同一发送者连发的不算接话");
+  assert.ok(pairs.some((p) => p.reply === "开空调吧"));
+});

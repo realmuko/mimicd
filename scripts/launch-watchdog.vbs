@@ -1,10 +1,15 @@
 ' Launch the mimicd watchdog with no console window.
-' Keep this file pure ASCII: wscript/cscript read .vbs as ANSI, so UTF-8
-' Chinese comments get mojibake and break the script (2026-11-18).
-' The watchdog is what keeps the WeChat engine alive, so autostart points here,
-' not at the engine itself.
+' Keep this file pure ASCII. Build the command with Chr(34) so quoting is unambiguous.
+' Optional data\node-path.txt: full path to node.exe; fallback "node".
 Set fso = CreateObject("Scripting.FileSystemObject")
 root = fso.GetParentFolderName(fso.GetParentFolderName(WScript.ScriptFullName))
+nodeExe = "node"
+nodeFile = root & "\data\node-path.txt"
+If fso.FileExists(nodeFile) Then
+  nodeExe = Trim(fso.OpenTextFile(nodeFile, 1).ReadAll)
+  If nodeExe = "" Then nodeExe = "node"
+End If
+cmd = Chr(34) & nodeExe & Chr(34) & " " & Chr(34) & root & "\scripts\watchdog.mjs" & Chr(34)
 Set sh = CreateObject("WScript.Shell")
 sh.CurrentDirectory = root
-sh.Run "node """ & root & "\scripts\watchdog.mjs""", 0, False
+sh.Run cmd, 0, False

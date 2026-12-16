@@ -75,6 +75,11 @@ export function buildPairs(messages: LearnMessage[], opts: { max?: number } = {}
     if (cur.from !== "other") continue;
     const reply = clean(cur.text);
     if (!usableReply(reply)) continue;
+    // 同一个人连发第二条不是「接话」，是独白；拿它当范例会教出复读/自说自话
+    const prev = rows[i - 1];
+    if (prev && prev.from === "other" && cur.sender && prev.sender && String(prev.sender) === String(cur.sender)) {
+      continue;
+    }
     const ctxParts: string[] = [];
     for (let j = Math.max(0, i - MAX_CTX); j < i; j++) {
       const m = rows[j]!;

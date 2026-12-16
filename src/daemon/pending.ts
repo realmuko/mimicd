@@ -15,10 +15,13 @@ export interface PendingItem {
   chat: string;
   kind: "group" | "dm" | "unknown";
   /** 群聊里每条消息带上发送者昵称，主模型才知道是群里哪个人说的 */
-  messages: Array<{ from: string; text: string; sender?: string; self?: boolean; at?: number }>;
+  messages: Array<{ from: string; text: string; sender?: string; self?: boolean; at?: number; localId?: number }>;
   createdAt: number;
   /** 过期时间：太久没回就别回了，避免翻旧账 */
   expiresAt: number;
+  /** 插件成功叫醒过一次的时间；过期时用来区分「模型沉默」和「桥接没叫醒」 */
+  wokeAt?: number;
+  wakes?: number;
   /** 已回复 / 已跳过 */
   /** 群聊没 @，等主模型判断要不要接 */
   needsJudgment?: boolean;
@@ -44,6 +47,24 @@ export interface PendingItem {
   needSearch?: boolean;
   /** PC 快路径：会话 hash（缩略图目录名） */
   pcHash?: string;
+  /**
+   * v6 Phase 1：这是「定时简报」而不是逐条消息的待办。
+   * 桥接看到它就把提示词改成「先选择：不说话（默认，无需工具）/ 接一句」。
+   */
+  briefing?: boolean;
+  briefingMode?: "topic" | "interval";
+  /** 简报模式：账号本人上一条发出的原话 */
+  lastOwn?: string;
+  /** 简报模式：两次简报的最短间隔（分钟） */
+  briefingGapMin?: number;
+  /** 简报模式：这份简报攒了多少条新消息 */
+  newMessageCount?: number;
+  /** v6 Phase 2：这个群的近况（引擎整理的群体记忆，已渲染成文本） */
+  groupMemory?: string;
+  /** v6.1：接着她说（active）/ 群聊围观（idle） */
+  conversation?: "active" | "idle";
+  /** v6.1：并行话题卡（先选一个话题再回） */
+  topics?: string;
   status: "open" | "replied" | "skipped" | "expired";
   reply?: string;
 }
@@ -53,16 +74,20 @@ export interface PendingOptions {
   ttlMs?: number;
   /** 最多挂几个（防止刷屏） */
   capacity?: number;
+  /** 待办过期（主模型没回也没 skip）时回调；用来记一条 model_skip 沉默 */
+  onExpire?: (item: PendingItem) => void;
 }
 
 export class PendingQueue {
   readonly #ttlMs: number;
   readonly #capacity: number;
+  readonly #onExpire?: (item: PendingItem) => void;
   #items = new Map<string, PendingItem>();
 
   constructor(opts: PendingOptions = {}) {
     this.#ttlMs = opts.ttlMs ?? 5 * 60 * 1000;
     this.#capacity = opts.capacity ?? 20;
+    this.#onExpire = opts.onExpire;
   }
 
   add(ctx: BrainContext): PendingItem {
@@ -78,6 +103,7 @@ export class PendingQueue {
         ...(m.sender ? { sender: m.sender } : {}),
         ...(m.self !== undefined ? { self: m.self } : {}),
         ...(typeof (m as { at?: number }).at === "number" ? { at: (m as { at?: number }).at } : {}),
+        ...(typeof (m as { localId?: number }).localId === "number" ? { localId: (m as { localId?: number }).localId } : {}),
       })),
       needsJudgment: ctx.needsJudgment,
       ...(ctx.context ? { context: ctx.context } : {}),
@@ -91,6 +117,14 @@ export class PendingQueue {
       ...(ctx.topicKeywords?.length ? { topicKeywords: ctx.topicKeywords.slice(0, 8) } : {}),
       ...(ctx.needSearch ? { needSearch: true } : {}),
       ...(ctx.pcHash ? { pcHash: ctx.pcHash } : {}),
+      ...(ctx.briefing ? { briefing: true } : {}),
+      ...(ctx.briefingMode ? { briefingMode: ctx.briefingMode } : {}),
+      ...(ctx.lastOwn ? { lastOwn: ctx.lastOwn.slice(0, 200) } : {}),
+      ...(typeof ctx.briefingGapMin === "number" ? { briefingGapMin: ctx.briefingGapMin } : {}),
+      ...(typeof ctx.newMessageCount === "number" ? { newMessageCount: ctx.newMessageCount } : {}),
+      ...(ctx.groupMemory ? { groupMemory: ctx.groupMemory.slice(0, 900) } : {}),
+      ...(ctx.conversation ? { conversation: ctx.conversation } : {}),
+      ...(ctx.topics ? { topics: ctx.topics.slice(0, 1200) } : {}),
       createdAt: now,
       expiresAt: now + this.#ttlMs,
       status: "open",
@@ -124,6 +158,15 @@ export class PendingQueue {
     if (!item || item.status !== "open") return null;
     item.status = "replied";
     return item;
+  }
+
+  /** 插件成功 schedule.create 后调用：记一次「确实叫醒过」。 */
+  markWoken(id: string, now = Date.now()): boolean {
+    const item = this.#items.get(id);
+    if (!item || item.status !== "open") return false;
+    item.wokeAt = now;
+    item.wakes = (item.wakes ?? 0) + 1;
+    return true;
   }
 
   /** 发送失败时把占位还回去，别让这条待办凭空消失。 */
@@ -166,7 +209,14 @@ export class PendingQueue {
   /** 过期的标掉；太久远的直接删，避免无限增长。 */
   sweep(now = Date.now()): void {
     for (const [id, item] of this.#items) {
-      if (item.status === "open" && now > item.expiresAt) item.status = "expired";
+      if (item.status === "open" && now > item.expiresAt) {
+        item.status = "expired";
+        try {
+          this.#onExpire?.(item);
+        } catch {
+          /* 回调失败不影响队列 */
+        }
+      }
       if (now - item.createdAt > 30 * 60 * 1000) this.#items.delete(id);
     }
   }

@@ -8,14 +8,58 @@
       23,
       8
     ],
-    "minGapMs": 300000,
+    "minGapMs": 120000,
     "maxPerHour": 6,
     "requireOtherSide": true,
-    "maxReplyChars": 200
+    "maxReplyChars": 200,
+    "quietAfterOwnMs": 480000
   },
   "autochat": {
-    "perChatCooldownMs": 300000,
-    "maxBackSteps": 3
+    "perChatCooldownMs": 180000,
+    "maxBackSteps": 3,
+    "briefing": {
+      "_说明": "v6.1：话题模式（默认）——话题有新进展/她开的话题没人接才叫醒，不按固定 10 分钟/4 次卡；话题内可连续聊。mode=interval 可回退旧节奏。",
+      "enabled": true,
+      "minGapMs": 600000,
+      "dmMinGapMs": 180000,
+      "minNewMessages": 3,
+      "dmMinNewMessages": 1,
+      "maxPerHour": 4,
+      "dmMaxPerHour": 8,
+      "directedBypass": true,
+      "activeWindowMs": 600000,
+      "activeGapMs": 45000,
+      "activeMinNewMessages": 1,
+      "activeMaxPerHour": 10,
+      "mode": "topic",
+      "settleMs": 20000,
+      "followUpMs": 600000
+    },
+    "groupMemory": {
+      "_说明": "v6 Phase 2：每 15 分钟/话题切换整理群体记忆（话题/参与人/承诺/待答/梗/人物卡），注入简报。默认关；本机 qwen 用 Ollama 的 OpenAI 兼容口。chats 为空 = 白名单里都做。",
+      "enabled": false,
+      "refreshMs": 900000,
+      "onTopicSwitch": true,
+      "chats": [],
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "model": "qwen3-vl:4b-instruct"
+    },
+    "topics": {
+      "_说明": "v6.1 多话题：用 DB 里的消息归到 2–4 条并行话题线；每 10 分钟让模型给话题起名/摘要。",
+      "enabled": true,
+      "idleCloseMs": 2700000,
+      "maxActive": 5,
+      "labelEnabled": true,
+      "labelRefreshMs": 600000,
+      "topicCooldownMs": 180000
+    }
+  },
+  "db": {
+    "_说明": "v6 Phase 0 数据层：messages/replies/silences 双写 SQLite（JSON 仍是行为真源）。默认关；灰度时改 true。",
+    "enabled": false,
+    "file": "data/mimicd.db",
+    "retentionDays": 90,
+    "_说明备份": "每天早上 VACUUM INTO 一份到 <库目录>/backup/mimicd-YYYYMMDD.db；backupDir 可改目录"
   },
   "pc": {
     "_说明": "v4.0 主感知：从 PC 微信本地库读消息。mode: auto=能读就 PC、失败退 OCR / pc=只用 PC / ocr=v3 老路径",

@@ -7,8 +7,8 @@
  * 脑子默认 scripted（确定、不用 API key）；要真聊天就配 brain.http。
  */
 
-import { readFileSync, mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync, mkdirSync, existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 import { Adb, AdbError, classifyDeviceError } from "../src/device/adb.ts";
 import { InjectorClient } from "../src/device/injector.ts";
@@ -36,7 +36,8 @@ import { detectChatKind } from "../src/monitor/chat.ts";
 import { World } from "../src/world/state.ts";
 import { AutoChat, DEFAULT_AUTOCHAT, type AutoChatConfig } from "../src/daemon/autochat.ts";
 import { startDaemonServer, type DaemonState } from "../src/daemon/server.ts";
-import { PendingQueue } from "../src/daemon/pending.ts";
+import { PendingQueue, type PendingItem } from "../src/daemon/pending.ts";
+import { openDb, type MimicdDb } from "../src/db/index.ts";
 import { HttpBrain, ScriptedBrain, type Brain } from "../src/brain/brain.ts";
 import { inQuietHours, type PolicyConfig } from "../src/policy/policy.ts";
 import type { PcConfig, PcSource } from "../src/pc/types.ts";
@@ -80,6 +81,8 @@ interface FileConfig {
     skipCooldownMin?: number;
     /** 一条回复最多拆成几条短句发（默认 3；1 = 不拆） */
     segmentsMax?: number;
+    /** 最后一条消息超过这么久（毫秒）就用引用回复；0=关（默认 3 分钟） */
+    quoteAfterMs?: number;
   };
   autochat?: Partial<AutoChatConfig> & { collectEveryMin?: number };
   brain?:
@@ -90,6 +93,19 @@ interface FileConfig {
   ocrScale?: number;
   /** 本地视觉模型（看图片用）：Ollama 地址 / 模型名 / 送进去前缩到多宽 */
   ocr?: { vlUrl?: string; vlModel?: string; vlMaxWidth?: number };
+  /**
+   * v6 Phase 0：SQLite 镜像（`data/mimicd.db`，WAL）。
+   * 默认关 —— 灰度时按机器/会话打开，打开失败自动退回纯 JSON 行为。
+   * 单一写者：只有引擎进程写；工具/脚本用 openDbReadOnly。
+   */
+  db?: {
+    enabled?: boolean;
+    file?: string;
+    /** messages 原文保留天数（默认 90；0 = 不清理；事实/摘要/人物卡不清理） */
+    retentionDays?: number;
+    /** 备份目录；不填 = `<库目录>/backup` */
+    backupDir?: string;
+  };
   token?: string;
 }
 
@@ -174,7 +190,30 @@ const eventFile = join(dataDir, "events", day, `run-${runId}.jsonl`);
 mkdirSync(join(dataDir, "events", day), { recursive: true });
 const eventLog = new EventLog({ file: eventFile, run: runId });
 
-const world = new World({ file: join(dataDir, "world.json") });
+// v6 Phase 0：SQLite 镜像。默认关（config.db.enabled 或 --db 打开）；任何打开/迁移错误
+// 都只降级回纯 JSON，不拦引擎启动 —— Phase 0 不许成为起不来的理由。
+const dbFlag = flag("db") ? true : flag("no-db") ? false : undefined;
+const dbEnabled = dbFlag ?? fileConfig.db?.enabled ?? false;
+const dbFile = resolve(arg("db-file", fileConfig.db?.file ?? join(dataDir, "mimicd.db")));
+// 0 / 负数 = 不清理（purgeOldMessages 会原样返回 0），不是「按 1 天清」
+const dbRetentionRaw = Number(arg("db-retention-days", String(fileConfig.db?.retentionDays ?? 90)));
+const dbRetentionDays = Number.isFinite(dbRetentionRaw) ? dbRetentionRaw : 90;
+let db: MimicdDb | undefined;
+let dbError: string | undefined;
+if (dbEnabled) {
+  try {
+    db = openDb({ file: dbFile });
+    console.log(`[db] ${db.file} 已打开（user_version=${db.version}，journal=${db.journalMode}）`);
+    eventLog.append("note", { stage: "db-open", file: db.file, version: db.version, journal: db.journalMode }, { src: "db" });
+  } catch (err) {
+    dbError = (err as Error).message;
+    console.error(`[db] 打开失败，退回纯 JSON 行为：${dbError}`);
+    eventLog.append("note", { stage: "db-open", error: dbError, fallback: "json" }, { src: "db" });
+  }
+}
+const dbHandle = db;
+
+const world = new World({ file: join(dataDir, "world.json"), ...(dbHandle ? { db: dbHandle } : {}) });
 world.load();
 
 const actuator = new Actuator({ adb, injector, ime }, { rng: createRng(Date.now() % 100000), eventLog, dryRun });
@@ -190,7 +229,8 @@ const labeler = new StickerLabeler();
 const skillsRunner = new SkillRunner({ device: { adb, injector, ime }, actuator, graph, eventLog, ocr, stickers, labeler });
 
 const handoffMode = fileConfig.brain?.kind === "handoff";
-const pending = handoffMode ? new PendingQueue() : undefined;
+let onPendingExpired: ((item: PendingItem) => void) | undefined;
+const pending = handoffMode ? new PendingQueue({ onExpire: (item) => onPendingExpired?.(item) }) : undefined;
 /** 群聊「交给主模型判断」的次数上限：群里一直有人在聊时，不该每轮都叫醒一次模型 */
 const judgmentTimes = new Map<string, number[]>();
 // 用户 2026-11-18：上限放多一点 —— 反正主模型已经开始思考了，发不发只是执行；
@@ -382,6 +422,8 @@ const auto = new AutoChat({
     Boolean(pending?.list().some((i) => i.chat === chat) || pending?.busy(chat)),
   config: autoCfg,
 });
+onPendingExpired = (item) => auto.notePendingExpired(item);
+
 
 const state: DaemonState = { paused: false, dryRun, startedAt: Date.now() };
 
@@ -518,7 +560,7 @@ async function maybeRecoverDevice(reason: string): Promise<boolean> {
   }
 }
 
-type ReplyKind = { text?: string; stickerMood?: string };
+type ReplyKind = { text?: string; stickerMood?: string; quoteText?: string };
 
 // 回复带表情的节制：模型想带，也要过这两道（用户 2026-11-17：别每条都带）
 const replyCfg = {
@@ -528,6 +570,8 @@ const replyCfg = {
   stickerFallback: fileConfig.reply?.stickerFallback ?? true,
   /** 一条回复最多拆成几条短句发（0/1 = 不拆） */
   segmentsMax: Math.max(0, Math.min(12, Number(fileConfig.reply?.segmentsMax ?? 8))),
+  /** 回复超过这么久以前的最后一条时，自动用「引用」再发（默认 3 分钟） */
+  quoteAfterMs: Math.max(0, Number(fileConfig.reply?.quoteAfterMs ?? 5 * 60_000)),
 };
 const lastStickerAt = new Map<string, number>();
 
@@ -639,7 +683,20 @@ async function sendReplyInner(
         { src: "handoff" },
       );
     }
+    const quoteText = String(kind.quoteText ?? "").trim();
+    if (quoteText) {
+      const qskill = registry.get("wechat.send_quote");
+      if (!qskill) return { ok: false, reason: "没有 wechat.send_quote 技能" };
+      const qr = await withAutomationIme(async () => {
+        const r = await skillsRunner.run(qskill, { quote: quoteText, text });
+        return { ok: r.ok, reason: r.reason };
+      });
+      eventLog.append("note", { stage: "reply-quote", chat, quote: quoteText.slice(0, 40), ok: qr.ok, reason: qr.reason ?? null }, { src: "handoff" });
+      if (!qr.ok) return { ok: false, reason: `引用回复失败：${qr.reason ?? "未知原因"}` };
+      textSent = true;
+    }
     const skill = registry.get(multi ? "wechat.send_texts" : "wechat.send_text");
+    if (!quoteText) {
     if (!skill) return { ok: false, reason: `没有 ${multi ? "wechat.send_texts" : "wechat.send_text"} 技能` };
     const result = await withAutomationIme(async () => {
       const r = await skillsRunner.run(skill, multi ? { texts: segments.join("\n") } : { text });
@@ -647,6 +704,7 @@ async function sendReplyInner(
     });
     if (!result.ok) return { ok: false, reason: result.reason };
     textSent = true;
+    }
   }
 
   // 回复里「顺带一个表情」要过概率 + 冷却；只发一个表情（不写字）不过闸，那是模型明确选择
@@ -956,11 +1014,29 @@ async function readImage(
 const daemon = await startDaemonServer(
   { world, auto, registry, runner: skillsRunner, eventLog, eventFile, state, control, probe, pending, sendReply, readLink, readImage: (chat: string, which?: number, opts?: { localId?: number; hash?: string; at?: number }) =>
       exclusive("read-image", () => readImage(chat, which, opts), 60000), say, recall: (chat: string, query: string) => auto.recall(chat, query), memoryOf: (chat: string) => auto.memoryOf(chat), onReplied: (chat: string, text: string) => auto.noteSent(chat, text), opportunities: () => auto.opportunities(), noteMemory: (chat: string, payload: unknown) => auto.noteMemory(chat, payload as Parameters<typeof auto.noteMemory>[1]), allowPendingInject: flag("allow-pending-inject"), exclusive, stickers, token: fileConfig.token,
+    // v6 Phase 0：/health 里报数据层状态（灰度对账第一眼看这里）
+    ...(dbHandle
+      ? {
+          db: {
+            stats: () => {
+              try {
+                return dbHandle.stats();
+              } catch (err) {
+                // 关闭中的那一瞬间 /health 还在被轮询：报错别把整个健康检查打成 500
+                return { ok: false, error: (err as Error).message };
+              }
+            },
+          },
+        }
+      : dbError
+        ? { db: { error: dbError } }
+        : {}),
     // 交接路径（/pending/reply）发出去之后也要挂同一个冷却，否则引擎自己发和
     // 主模型发是两套节奏：交接那边不冷却，就会同一会话连着叫醒好几次。
     perChatCooldownMs: autoCfg.perChatCooldownMs, maxReplyChars: autoCfg.policy.maxReplyChars,
     // 判「这条不接」之后冷却多久再看下一批。默认 5 分钟（server 里的 DEFAULT_SKIP_COOLDOWN_MS），
     // 真机上群里一热，5 分钟攒 20 条、再来还是判不接 —— 看着就是一小时没人（2026-11-20 用户连问三次）。
+    quoteAfterMs: replyCfg.quoteAfterMs,
     ...(typeof fileConfig.reply?.skipCooldownMin === "number"
       ? { skipCooldownMs: Math.max(0, fileConfig.reply.skipCooldownMin) * 60_000 }
       : {}),
@@ -982,6 +1058,9 @@ console.log(
       brain: brain.name,
       pc: { mode: pcConfig.mode, available: Boolean(pc) },
       policy: autoCfg.policy,
+      db: dbHandle
+        ? { enabled: true, file: dbHandle.file, version: dbHandle.version }
+        : { enabled: Boolean(dbEnabled), ...(dbError ? { error: dbError } : {}) },
       once,
     },
     null,
@@ -998,6 +1077,34 @@ if (once) {
 
 let timer: NodeJS.Timeout | null = null;
 let stopping = false;
+
+/**
+ * v6 Phase 0 维护：每小时清一次 90 天前的原文，每天 VACUUM INTO 一份冷备份。
+ * 备份按「当天文件已存在就跳过」判重 —— 进程当天重启多次也只留一份。
+ * 失败只记事件：维护不能影响聊天。
+ */
+let lastDbMaintainAt = 0;
+const DB_MAINTAIN_EVERY_MS = 60 * 60 * 1000;
+function maybeMaintainDb(): void {
+  if (!dbHandle) return;
+  const now = Date.now();
+  if (now - lastDbMaintainAt < DB_MAINTAIN_EVERY_MS) return;
+  lastDbMaintainAt = now;
+  try {
+    const purged = dbHandle.purgeOldMessages(dbRetentionDays, now);
+    const d = new Date(now);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const dayKey = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+    const backupDir = fileConfig.db?.backupDir ? resolve(fileConfig.db.backupDir) : join(dirname(dbFile), "backup");
+    let backup: string | undefined;
+    if (!existsSync(join(backupDir, `mimicd-${dayKey}.db`))) {
+      backup = dbHandle.backup(backupDir);
+    }
+    eventLog.append("note", { stage: "db-maintain", purged, ...(backup ? { backup } : {}), retentionDays: dbRetentionDays }, { src: "db" });
+  } catch (err) {
+    eventLog.append("note", { stage: "db-maintain", error: (err as Error).message }, { src: "db" });
+  }
+}
 /**
  * 这一拍之后等多久再跑下一拍。
  *
@@ -1035,6 +1142,7 @@ async function loop(): Promise<void> {
     // 这一拍走的是 PC 就用 pc.pollMs 的节奏，退回 OCR 就回到 --interval
     tickWaitMs = pickTickWait(result.source);
     world.save(); // 每轮落盘：强杀进程时也不至于丢光会话状态
+    maybeMaintainDb(); // v6：DB 保留期清理 + 每日备份（内部一小时/一天各一次）
     // 没有白名单未读 → 顺手做一次收藏巡检（不然红点被读掉后永远收不到新表情）
     if (
       !result.acted &&
@@ -1091,6 +1199,13 @@ const shutdown = async () => {
   stopping = true;
   if (timer) clearTimeout(timer);
   world.save();
+  // 关库前先 checkpoint 一下，WAL 里的尾巴落进主文件（进程后面被强杀也不丢最近写入）
+  try {
+    dbHandle?.raw.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    dbHandle?.close();
+  } catch (err) {
+    console.error(`[db] 关闭失败：${(err as Error).message}`);
+  }
   eventLog.close();
   // 收掉还在跑的 adb 客户端：孤儿 adb.exe 会一直占着设备，下次启动就是「no devices」
   const killed = await adb.killAllChildren().catch(() => 0);

@@ -16,7 +16,8 @@ import path from "node:path";
 import { DATA_DIR, configInfo, engineConfigInfo, loadConfig, saveConfig } from "./lib/config.js";
 import { MimicdEngine } from "./lib/engine.js";
 import { PendingBridge } from "./lib/bridge.js";
-import { formatHits, webSearch } from "./lib/search.js";
+import { formatHits, readDshDeepseekToken, webSearch } from "./lib/search.js";
+import { checkFabricated, checkFabricatedBatch } from "./lib/fabricated.js";
 import { startApi } from "./lib/api.js";
 import { listSessions } from "./lib/sessions.js";
 import {
@@ -34,6 +35,8 @@ export const inject = ["tools"];
 const VERSION = "0.1.0";
 const ENGINE_TOKEN = String(process.env.MIMICD_TOKEN || "");
 const MAX_LOG_BYTES = 1024 * 1024;
+/** 身份契约运行时检查的总开关（排障时可设 MIMICD_FABRICATED_GUARD=off 临时关掉） */
+const FABRICATED_GUARD_ON = String(process.env.MIMICD_FABRICATED_GUARD ?? "").toLowerCase() !== "off";
 
 /** 引擎 /control 实际支持的动作（见 mimicd tools/daemon.ts 的 control）。 */
 const CONTROL_ACTIONS = new Set(["pause", "resume", "dry_run", "wet", "tick"]);
@@ -71,6 +74,50 @@ function makeEngine(cfg = loadConfig()) {
     baseUrl: cfg?.bridge?.engineUrl || "http://127.0.0.1:65480",
     token: ENGINE_TOKEN,
   });
+}
+
+/**
+ * 取这条待办里允许引用的「经历」：记忆、群体近况、上下文、她以前发过的原话。
+ * 拿不到待办（已过期）返回 null —— 不拦，交给引擎报 404。
+ */
+async function evidenceFor(engine, id) {
+  try {
+    const body = await engine.pending();
+    const item = (Array.isArray(body?.items) ? body.items : []).find((x) => String(x?.id) === String(id));
+    if (!item) return null;
+    return [
+      item.memory,
+      item.groupMemory,
+      item.context,
+      item.lastOwn,
+      ...(Array.isArray(item.messages) ? item.messages.filter((m) => m?.from === "me").map((m) => m?.text) : []),
+    ]
+      .filter(Boolean)
+      .join("\n");
+  } catch {
+    // 引擎暂时读不到待办：不因为读不到证据就误拦（发送本身会失败）
+    return "";
+  }
+}
+
+function fabricatedError(check, where = "") {
+  return new Error(
+    `这句话${where}有没依据的经历/承诺：「${check.hit}」。${check.reason} ` +
+      `改写成不承诺参加、不编经历的说法（比如「你们打，我围观」「听着就爽」），或者干脆不说。`,
+  );
+}
+async function searchToken(ctx) {
+  try {
+    const account = ctx?.get?.("deepseekAccount");
+    if (account?.resolveToken) {
+      const raw = await Promise.resolve(account.resolveToken("https://api.deepseek.com"));
+      const token = typeof raw === "string" ? raw : raw?.token;
+      if (token && String(token).length > 20) return String(token);
+    }
+  } catch {
+    /* 服务没注册/拒绝：退回读凭证库 */
+  }
+  return readDshDeepseekToken();
 }
 
 /** 让返回值可无损序列化：undefined / NaN / Infinity 会让工具调用直接失败。 */
@@ -119,6 +166,10 @@ function startBridge(reason = "") {
       chatSessions: cfg.bridge.chatSessions ?? {},
       schedule: scheduleRef,
       intervalMs: cfg.bridge.intervalMs,
+      autoReadImage: cfg.bridge.autoReadImage !== false,
+      autoImageTimeoutMs: cfg.bridge.autoImageTimeoutMs,
+      autoReadLink: cfg.bridge.autoReadLink !== false,
+      autoLinkTimeoutMs: cfg.bridge.autoLinkTimeoutMs,
       log,
     });
     bridge.start();
@@ -471,7 +522,18 @@ export function apply(ctx) {
     isConcurrencySafe: () => false,
     async execute(args, _exec, cfg) {
       if (!args.text && !args.stickerMood) throw new Error("text 和 stickerMood 至少给一个");
-      return makeEngine(cfg).reply(String(args.id), {
+      const engine = makeEngine(cfg);
+      if (args.text && FABRICATED_GUARD_ON) {
+        const evidence = await evidenceFor(engine, String(args.id));
+        if (evidence !== null) {
+          const check = checkFabricated(String(args.text), evidence);
+          if (!check.ok) {
+            log(`fabricated 拦下「${check.hit}」：${check.reason}`);
+            throw fabricatedError(check);
+          }
+        }
+      }
+      return engine.reply(String(args.id), {
         text: args.text ? String(args.text) : "",
         stickerMood: args.stickerMood ? String(args.stickerMood) : undefined,
       });
@@ -513,7 +575,17 @@ export function apply(ctx) {
     async execute(args, _exec, cfg) {
       const messages = Array.isArray(args.messages) ? args.messages : [];
       if (messages.length === 0) throw new Error("messages 不能为空");
-      return makeEngine(cfg).plan(String(args.id), {
+      const engine = makeEngine(cfg);
+      const texts = messages.slice(0, 3).map((m) => String(m?.text ?? ""));
+      const evidence = FABRICATED_GUARD_ON ? await evidenceFor(engine, String(args.id)) : null;
+      if (evidence !== null) {
+        const check = checkFabricatedBatch(texts, evidence);
+        if (!check.ok) {
+          log(`fabricated 拦下第 ${Number(check.index) + 1} 条「${check.hit}」：${check.reason}`);
+          throw fabricatedError(check, `（第 ${Number(check.index) + 1} 条）`);
+        }
+      }
+      return engine.plan(String(args.id), {
         messages: messages.slice(0, 3),
         reason: args.reason ? String(args.reason) : "",
         topic: args.topic ? String(args.topic) : "",
@@ -655,14 +727,15 @@ export function apply(ctx) {
     async execute(args) {
       const query = String(args?.query ?? "").trim();
       if (!query) throw new Error("query 不能为空");
-      const r = await webSearch(query, { count: 5 });
+      const token = await searchToken(ctx);
+      const r = await webSearch(query, { count: 5, ...(token ? { deepseekToken: token } : {}) });
       return { ok: Boolean(r.ok), engine: r.engine, hits: r.hits, text: formatHits(r.hits, r.engine) };
     },
   });
 
   registerTool(ctx, {
     name: "wechat_read_image",
-    description: "看一眼会话里对方发的图片，让本地视觉模型说清楚图里是什么。OCR 只把图片标成「[图片]」，需要知道图里内容时才调；不调也能瞎接。会占用手机十几秒。",
+    description: "看一眼会话里对方发的图片，让视觉模型说清楚图里是什么。PC 有缓存缩略图时约 2 秒；找不到才走手机（十几秒）。OCR 只把图片标成「[图片]」，需要知道图里内容时才调。",
     parameters: {
       type: "object",
       properties: {

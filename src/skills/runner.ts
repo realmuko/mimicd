@@ -217,6 +217,66 @@ export class SkillRunner {
         return this.#deps.actuator.typeText(text);
       }
 
+      case "act.quote_text": {
+        // 长按一条消息 → 菜单里点「引用」；用于隔了很久再回旧话题（用户 2026-12-14）
+        const target = String(args["text"] ?? "").trim();
+        if (!target) throw new SkillRunError("act.quote_text 少了 text");
+        const ocrDeps = this.#deps.ocr;
+        if (!ocrDeps) throw new SkillRunError("没有配置 OCR（deps.ocr 为空）");
+        const area = this.#optionalRect(step, args["region"] as string | undefined, "chat.message_area");
+        const maxScrolls = Math.max(0, Math.min(6, Number(args["maxScrolls"] ?? 3)));
+        const norm = (v: unknown) => String(v ?? "").replace(/\s+/g, "");
+        const want = norm(target);
+        let hit = null;
+        for (let k = 0; k <= maxScrolls && !hit; k++) {
+          const shot = await this.#deps.device.adb.screencap();
+          const bmp = decode(shot.png);
+          const ocr = await ocrDeps.recognize(shot.png, area);
+          // 同一个词/同一句话可能在聊天里出现多次：取屏幕最下面那一条（最近），
+          // 且优先完全匹配；否则会把上面的旧消息当成引用目标。
+          const matches = ocr.lines.filter((line) => {
+            const t = norm(line.text);
+            return t.length >= 4 && (want.includes(t) || t.includes(want));
+          });
+          const exact = matches.find((line) => norm(line.text) === want);
+          // 其次选覆盖目标文字最多的一行；一样长再取更靠下的（更近）
+          const scored = matches
+            .map((line) => ({ line, score: Math.min(norm(line.text).length, want.length) }))
+            .sort((a, b) => b.score - a.score || b.line.y - a.line.y);
+          hit = exact ?? scored[0]?.line ?? null;
+          if (hit) break;
+          // 往下滑（手指往下）= 看更早的消息
+          await this.#deps.actuator.swipe(
+            { x: area.x + area.w / 2, y: area.y + area.h * 0.25 },
+            { x: area.x + area.w / 2, y: area.y + area.h * 0.8 },
+            240,
+          );
+          await new Promise((r) => setTimeout(r, 450));
+        }
+        const found = hit;
+        if (!found) throw new SkillRunError(`没找到要引用的消息「${target.slice(0, 20)}」`);
+        await this.#deps.actuator.holdRect({ x: found.x, y: found.y, w: found.w, h: found.h });
+        await new Promise((r) => setTimeout(r, 650));
+        const menuShot = await this.#deps.device.adb.screencap();
+        const menuBmp = decode(menuShot.png);
+        const panel = findDarkPanel(menuBmp);
+        // 只在深色浮层里找「引用」：整屏 OCR 会把聊天里本来就有「引用」两个字的消息当成菜单项，
+        // 结果点到别处（2026-12-14 用户：引用点得不对）。
+        if (!panel) throw new SkillRunError("长按后没找到浮层菜单（可能没选中气泡）");
+        const menuOcr = await ocrDeps.recognize(menuShot.png, panel.rect);
+        const quote = menuOcr.lines.find((l) => /引\s*用/.test(l.text));
+        if (quote) {
+          await this.#deps.actuator.tapPoint(quote.x + quote.w / 2, quote.y + quote.h / 2, 60);
+        } else {
+          // 文本消息菜单：第二行第一格是「引用」
+          const cell = panel.cell(0, 1, 5, 2);
+          await this.#deps.actuator.tapPoint(cell.x, cell.y, 60);
+        }
+        await new Promise((r) => setTimeout(r, 400));
+        this.#deps.eventLog?.append("note", { op: "quote_text", chars: found.text.length }, { src: "skills.runner" });
+        return { quoted: true, text: found.text };
+      }
+
       case "act.clear_input": {
         // 输入框里可能有上一次没发出去的残句（真机 19:29 看到两条回复粘在草稿里，
         // 中间还夹着 %%% 的乱码）。发新的一句之前先清干净，免得越攒越长。

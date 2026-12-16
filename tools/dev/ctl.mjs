@@ -9,7 +9,10 @@
 //
 // 笔记本上通过 SSH 跑：ssh <user>@<laptop-ip> "cd D:\mimicd && node tools\dev\ctl.mjs status"
 
+import { writeMaintenance } from "../../scripts/maintenance.mjs";
+
 const base = process.env.MIMICD_URL ?? "http://127.0.0.1:65480";
+const dataDir = new URL("../../data/", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
 const action = process.argv[2] ?? "status";
 
 async function call(path, body) {
@@ -32,6 +35,10 @@ const brief = (h) =>
   });
 
 try {
+  if (action === "restart") {
+    // 手动重启先占维护窗口：watchdog 在 3 分钟内不会把端口空着当成崩溃
+    writeMaintenance(dataDir, { reason: "ctl restart" });
+  }
   if (action !== "status" && action !== "send") {
     console.log("ctl:", JSON.stringify(await call("/control", { action })));
   }

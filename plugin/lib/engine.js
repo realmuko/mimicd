@@ -201,6 +201,13 @@ export class MimicdEngine {
     });
   }
 
+  /** 插件成功叫醒后回执：过期时区分「模型没回」和「桥接没叫醒」。 */
+  async markWoken(id) {
+    const trimmed = String(id ?? "").trim();
+    if (!trimmed) throw new EngineError("id 不能为空");
+    return this.call("/pending/wake", { method: "POST", body: { id: trimmed } });
+  }
+
   async skip(id, reason = "") {
     const trimmed = String(id ?? "").trim();
     if (!trimmed) throw new EngineError("id 不能为空");

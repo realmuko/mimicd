@@ -56,3 +56,21 @@ test("pending：容量上限丢最老的", () => {
   assert.ok(q.get(b.id));
   assert.ok(q.get(c.id));
 });
+test("pending：过期回调只触发一次（用于记 model_skip）", () => {
+  let n = 0;
+  const q = new PendingQueue({ ttlMs: 1000, onExpire: () => { n++; } });
+  q.add(ctx());
+  q.sweep(Date.now() + 2000);
+  q.sweep(Date.now() + 3000);
+  assert.equal(n, 1);
+});
+
+test("pending：markWoken 记录确实叫醒过（过期时区分 model_skip/桥接离线）", () => {
+  const q = new PendingQueue({ ttlMs: 1000 });
+  const item = q.add(ctx());
+  assert.equal(item.wokeAt, undefined);
+  assert.equal(q.markWoken(item.id, 1234), true);
+  assert.equal(item.wokeAt, 1234);
+  assert.equal(item.wakes, 1);
+  assert.equal(q.markWoken("missing"), false);
+});

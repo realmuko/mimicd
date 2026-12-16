@@ -23,6 +23,7 @@ test("仓库里的微信技能全部通过校验", () => {
     "wechat.read_screen",
     "wechat.read_summary",
     "wechat.save_sticker",
+    "wechat.send_quote",
     "wechat.send_sticker",
     "wechat.send_sticker_mood",
     "wechat.send_text",

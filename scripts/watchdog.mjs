@@ -21,6 +21,7 @@ import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { activeMaintenance } from "./maintenance.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 65480;
@@ -72,6 +73,9 @@ const FAIL_TO_RESTART = 3;
 const TICK_STALE_MS = 180_000;
 const HTTP_TIMEOUT_MS = 8_000;
 const RESTART_COOLDOWN_MS = 120_000;
+const BRIDGE_HB = path.join(DATA, "bridge-hb.log");
+const BRIDGE_STALE_MS = 180_000;
+const DSH_CHECK_MS = 5 * 60_000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -232,19 +236,85 @@ function ensureOtaDisabled() {
   }
 }
 
+function statMtime(file) {
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function dshRunning() {
+  try {
+    const out = execFileSync("tasklist", ["/FI", "IMAGENAME eq DeepSeek Harness.exe", "/FO", "CSV", "/NH"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 10000,
+    });
+    return /DeepSeek Harness\.exe/i.test(out);
+  } catch {
+    return false;
+  }
+}
+
+/** DSH/插件死了，引擎还活着时，待办会过期；这里只兜底“DSH 进程完全不在”。 */
+function ensureDsh() {
+  if (Date.now() - lastDshCheckAt < DSH_CHECK_MS) return;
+  lastDshCheckAt = Date.now();
+  const hbAt = statMtime(BRIDGE_HB);
+  if (hbAt > 0 && Date.now() - hbAt < BRIDGE_STALE_MS) return;
+  if (dshRunning()) {
+    log("bridge 心跳停了，但 DeepSeek Harness 进程还在（可能插件被停用），不自动重启");
+    return;
+  }
+  log("bridge 心跳停了，DeepSeek Harness 进程不在 —— 启动 DSHLaunch");
+  try {
+    execFileSync("schtasks", ["/run", "/tn", "DSHLaunch"], { windowsHide: true, timeout: 15000 });
+  } catch (err) {
+    log(`启动 DSHLaunch 失败：${err?.message || err}`);
+  }
+}
+
 let fails = 0;
 let lastRestartAt = 0;
+let lastMaintLogAt = 0;
+let justLeftMaintenance = false;
+let lastDshCheckAt = 0;
 
 async function tick() {
+  // 手动维护（ctl restart）期间端口会短暂空着：别当成引擎崩了
+  const maint = activeMaintenance(DATA);
+  if (maint) {
+    if (Date.now() - lastMaintLogAt > 60_000) {
+      log(`维护窗口（${maint.reason}，剩余 ${Math.ceil((maint.until - Date.now()) / 1000)}s），跳过健康检查`);
+      lastMaintLogAt = Date.now();
+    }
+    justLeftMaintenance = true;
+    return;
+  }
   try {
     ensureOtaDisabled();
   } catch {
     /* 设备不在就算了，别影响主循环 */
   }
   const h = await checkHealth();
+  if (!h.ok && justLeftMaintenance) {
+    justLeftMaintenance = false;
+    log(`维护窗口结束但引擎仍不可用（${h.why}）—— 立即重启`);
+    const done = await restart(h.why);
+    if (done) lastRestartAt = Date.now();
+    fails = 0;
+    return;
+  }
+  justLeftMaintenance = false;
   if (h.ok) {
     if (fails > 0) log(`恢复健康（之前连续失败 ${fails} 次）`);
     fails = 0;
+    try {
+      ensureDsh();
+    } catch {
+      /* 设备/任务查询失败不影响引擎守护 */
+    }
     return;
   }
   fails++;

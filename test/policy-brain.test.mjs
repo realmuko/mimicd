@@ -27,6 +27,27 @@ function fresh(text, from = "other") {
 // 挑一个不在静默时段的时间：中午 12 点
 const NOON = new Date(2026, 10, 17, 12, 0, 0).getTime();
 
+test("策略：对话态跳过闭麦/最小间隔（正常一来一回），仍受每小时上限", () => {
+  const chat = chatState({
+    kind: "group",
+    replies: [NOON - 30_000],
+    ownReplies: [{ text: "先清左边", at: NOON - 30_000 }],
+  });
+  const config = {
+    quietHours: null,
+    minGapMs: 300_000,
+    quietAfterOwnMs: 480_000,
+    requireOtherSide: true,
+    groupStrategy: "judge",
+    maxPerHour: 6,
+    mergeWindowMs: 0,
+  };
+  const blocked = decide({ now: NOON, chat, fresh: [fresh("然后呢")], config });
+  assert.equal(blocked.reply, false, "非对话态会被闭麦/最小间隔拦住");
+  const ok = decide({ now: NOON, chat, fresh: [fresh("然后呢")], conversationActive: true, config });
+  assert.equal(ok.reply, true, ok.reason);
+});
+
 test("策略：正常情况放行", () => {
   const d = decide({ now: NOON, chat: chatState(), fresh: [fresh("在吗")] });
   assert.equal(d.reply, true, d.reason);

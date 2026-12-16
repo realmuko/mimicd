@@ -176,6 +176,42 @@ test("daemon：交接模式 —— /pending 列出、/pending/reply 发出并出
   }
 });
 
+test("daemon：v6 —— 交接 reply/skip 双写 replies 与 silences(model_skip)", async () => {
+  const { PendingQueue } = await import("../src/daemon/pending.ts");
+  const { openDb } = await import("../src/db/index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "daemon-db-"));
+  const db = openDb({ file: join(dir, "mimicd.db") });
+  const world = new World({ db });
+  const queue = new PendingQueue();
+  const { deps } = makeDeps({
+    world,
+    pending: queue,
+    sendReply: async () => ({ ok: true, textSent: true, stickerSent: true, mood: "开心" }),
+  });
+
+  const toReply = queue.add({ chat: "张三", kind: "dm", messages: [{ from: "other", text: "在吗" }] });
+  const toSkip = queue.add({ chat: "李四", kind: "dm", messages: [{ from: "other", text: "帮我砍一刀" }] });
+  const d = await startDaemonServer(deps, { port: 0 });
+  try {
+    const reply = await post(d.port, "/pending/reply", { id: toReply.id, text: "在的", stickerMood: "开心" });
+    assert.equal(reply.status, 200);
+    const replies = db.recentReplies("张三", 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].text, "在的");
+    assert.equal(replies[0].sticker, "开心");
+
+    const skip = await post(d.port, "/pending/skip", { id: toSkip.id, reason: "不想砍" });
+    assert.equal(skip.status, 200);
+    const silences = db.listSilences({ chatId: "李四", stage: "model_skip" });
+    assert.equal(silences.length, 1);
+    assert.equal(silences[0].thought, "不想砍");
+    assert.ok(silences[0].windowEnd >= silences[0].createdAt - 1);
+  } finally {
+    await d.close();
+    db.close();
+  }
+});
+
 test("daemon：文字发出去了、表情没发成 —— 待办要出队，不能退回重试（回归：同一句发两遍）", async () => {
   const { PendingQueue } = await import("../src/daemon/pending.ts");
   const queue = new PendingQueue();
@@ -334,6 +370,33 @@ test("daemon：回复可以同时带一句话和一个表情（先文字后表�
     const r = await post(d.port, "/pending/reply", { id: item.id, text: "笑死", stickerMood: "无语" });
     assert.equal(r.status, 200);
     assert.deepEqual(kinds[0], { text: "笑死", stickerMood: "无语" });
+  } finally {
+    await d.close();
+  }
+});
+
+test("daemon：隔得久的消息自动带 quoteText 交给发送层", async () => {
+  const { PendingQueue } = await import("../src/daemon/pending.ts");
+  const queue = new PendingQueue();
+  let got = null;
+  const { deps } = makeDeps({
+    pending: queue,
+    quoteAfterMs: 3 * 60_000,
+    sendReply: async (chat, kind) => {
+      got = kind;
+      return { ok: true, textSent: true };
+    },
+  });
+  const item = queue.add({
+    chat: "家庭群",
+    kind: "group",
+    messages: [{ from: "other", text: "我那台老机器又蓝屏了", at: Date.now() - 10 * 60_000 }],
+  });
+  const d = await startDaemonServer(deps, { port: 0 });
+  try {
+    const reply = await post(d.port, "/pending/reply", { id: item.id, text: "先看下内存条" });
+    assert.equal(reply.status, 200);
+    assert.equal(got.quoteText, "我那台老机器又蓝屏了");
   } finally {
     await d.close();
   }

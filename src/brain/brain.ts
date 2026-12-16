@@ -17,6 +17,9 @@ export interface BrainMessage {
   sender?: string;
   /** from="me" 时：true=机器人自己发的；false=账号本人（主人）发的 */
   self?: boolean;
+  /** PC 库的 local_id / 消息时间（图片快路径和「太旧」判断用） */
+  localId?: number;
+  at?: number;
 }
 
 export interface BrainContext {
@@ -51,6 +54,32 @@ export interface BrainContext {
   needSearch?: boolean;
   /** PC 快路径：这个会话在微信缓存里的 hash（md5(会话 id)），用来定位缩略图 */
   pcHash?: string;
+  /**
+   * v6 Phase 1：这是一次「定时简报」，不是每条都必须回的消息。
+   * 桥接会把提示词的第一步改成选择：不说话（无需工具，默认）/ 接一句。
+   */
+  briefing?: boolean;
+  /** v6.1：topic=话题有新进展才叫醒；interval=旧的固定间隔 */
+  briefingMode?: "topic" | "interval";
+  /** 简报模式下：账号本人上一条发出的原话（别重复、也别接自己的话） */
+  lastOwn?: string;
+  /** 两次简报之间的最短间隔（分钟），给提示词交代节奏 */
+  briefingGapMin?: number;
+  /** 这份简报里攒了多少条新消息 */
+  newMessageCount?: number;
+  /**
+   * v6 Phase 2：群体记忆（当前话题 / 参与人 / 答应的事 / 没答的问题 / 梗 / 人物卡），
+   * 已渲染成紧凑文本。给提示词当背景，不要逐条复述。
+   */
+  groupMemory?: string;
+  /**
+   * v6.1：这一拍是「接着她的话聊」还是「围观群聊」。
+   * active = 有人回她/引用她/@她、或私聊里对方在等回答：可以按对话节奏接；
+   * idle = 群里闲聊：默认不说。
+   */
+  conversation?: "active" | "idle";
+  /** v6.1：群里同时在聊的 2–4 个话题卡（引擎从 topics 表整理）。模型先选话题再回。 */
+  topics?: string;
 }
 
 export interface Brain {

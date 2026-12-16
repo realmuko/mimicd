@@ -91,6 +91,8 @@ export interface DecideInput {
    * 不传时会自动读 chat.unsent —— autochat 只要 queueUnsent 就能生效。
    */
   unsent?: SeenMessage[];
+  /** v6.1：这一拍是接着她的话聊（有人在回她/私聊）——对话节奏不该被闭麦/最小间隔/注意力拦住 */
+  conversationActive?: boolean;
   config?: Partial<PolicyConfig>;
 }
 
@@ -122,6 +124,7 @@ export function decide(input: DecideInput): Decision {
   // 旧插件的教训：冷却期里消息已经进 seen，短窗口预算会把它们抵掉；
   // 等冷却解除再进会话，微信又清了未读 —— 消息就永久丢了。
   const unsent = input.unsent ?? chat.unsent ?? [];
+  const engaged = input.conversationActive === true;
   const pending = dedupeById([...unsent, ...input.fresh]).sort((a, b) => a.firstSeenAt - b.firstSeenAt);
   const backlog = pending.filter((m) => unsent.some((u) => u.id === m.id)).length;
 
@@ -177,14 +180,14 @@ export function decide(input: DecideInput): Decision {
   }
 
   const lastReply = chat.replies[chat.replies.length - 1] ?? 0;
-  if (!mentioned && now - lastReply < cfg.minGapMs) {
+  if (!mentioned && !engaged && now - lastReply < cfg.minGapMs) {
     return reject(`距上次回复不足 ${Math.round(cfg.minGapMs / 60000)} 分钟`);
   }
 
   // 刚说完先闭嘴：不是被点名时，自己上一条发出后的几分钟内不接，
   // 否则每句都接会变成一问一答的乒乓（2026-12-04 用户：「一句一句接话，频率太高」）。
   const quietAfter = cfg.quietAfterOwnMs ?? 0;
-  if (quietAfter > 0 && !mentioned) {
+  if (quietAfter > 0 && !mentioned && !engaged) {
     const own = (chat.ownReplies ?? []).filter((r) => now - r.at >= 0 && now - r.at < quietAfter);
     if (own.length > 0) {
       return reject(`刚说完，先等他们接（静默 ${Math.round(quietAfter / 60000)} 分钟）`);
@@ -193,7 +196,8 @@ export function decide(input: DecideInput): Decision {
 
   const hourAgo = now - 60 * 60 * 1000;
   const recent = chat.replies.filter((t) => t >= hourAgo).length;
-  if (recent >= cfg.maxPerHour) {
+  // maxPerHour=0 表示不设上限（话题模式在「话题有进展」时会这样放行）
+  if (cfg.maxPerHour > 0 && recent >= cfg.maxPerHour) {
     return reject(`这一小时已回 ${recent} 条，到上限`);
   }
 
@@ -201,7 +205,7 @@ export function decide(input: DecideInput): Decision {
   // 放在硬闸（冷却/限频）之后、合并窗口之前：该等还是等，只是"值不值得看"先筛掉。
   let mustWake = mentioned;
   let attention: AttentionResult | undefined;
-  if (cfg.attention?.enabled && chat.kind !== "dm") {
+  if (cfg.attention?.enabled && chat.kind !== "dm" && !engaged) {
     attention = scoreAttention(
       {
         kind: chat.kind === "group" ? "group" : "unknown",
@@ -232,7 +236,7 @@ export function decide(input: DecideInput): Decision {
   //   - 已经等够上限：从最早一条待处理消息算，到点必须放行。
   const dmFirst = chat.kind !== "group" && (chat.replies.length ?? 0) === 0;
   const debounceMode = cfg.debounce?.mode;
-  if (!mustWake && !dmFirst && debounceMode && debounceMode !== "off") {
+  if (!mustWake && !engaged && !dmFirst && debounceMode && debounceMode !== "off") {
     const wait = debounceWait(
       pending.map((m) => ({
         from: m.from,
@@ -244,7 +248,7 @@ export function decide(input: DecideInput): Decision {
       debounceMode,
     );
     if (wait) return reject(`${wait.reason}，再等等`);
-  } else if (!mustWake && cfg.mergeWindowMs > 0) {
+  } else if (!mustWake && !engaged && cfg.mergeWindowMs > 0) {
     const latestOther = [...pending].reverse().find((m) => m.from === "other");
     const earliestOther = pending.find((m) => m.from === "other");
     const maxWait = Math.max(cfg.mergeWindowMs, cfg.maxMergeWaitMs || cfg.mergeWindowMs * 3);

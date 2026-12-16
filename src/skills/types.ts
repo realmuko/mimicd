@@ -23,6 +23,7 @@ export const OPS = [
   "act.goto_list",
   "act.close_panel",
   "act.tap_link_card",
+  "act.quote_text",
   "act.tap_sticker_slot",
   "act.clear_input",
   "act.send_current_text",

@@ -534,6 +534,8 @@ test("自动聊天：群聊 judge 策略 —— 没 @ 也挂给主模型判断�
     eventLog: log,
     config: {
       // 合并窗口这里关掉：这个用例只看 judge 是否放行（合并窗口另有单测）
+      // 这个用例只验证 judge 放行，简报条数门槛调成 1
+      briefing: { minNewMessages: 1, minGapMs: 0 },
       policy: { quietHours: null, whitelist: [], groupStrategy: "judge", mergeWindowMs: 0 },
       rowTapX: 300,
       handoff: async (c) => {

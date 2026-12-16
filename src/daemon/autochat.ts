@@ -18,13 +18,13 @@ import { systemDialogPackage } from "../perception/page.ts";
 import { findCardTitle } from "../perception/cards.ts";
 import { findImageBubbles } from "../perception/bubbles.ts";
 import { cleanName, isNameLine, scanList } from "../monitor/scan.ts";
-import { detectChatKind, titleFromOcr, titleMatches } from "../monitor/chat.ts";
+import { detectChatKind, mentionsMe, titleFromOcr, titleMatches } from "../monitor/chat.ts";
 import { decide, pickChat, sameChatName, type PolicyConfig } from "../policy/policy.ts";
 import type { Brain, BrainContext } from "../brain/brain.ts";
 import { enterChat, findMentionTag, scrollToBottom } from "./navigate.ts";
 import type { ImePort } from "../device/types.ts";
 
-import type { World } from "../world/state.ts";
+import type { SeenMessage, World } from "../world/state.ts";
 import type { Actuator } from "../act/actuator.ts";
 import type { PcChatSummary, PcConfig, PcHealth, PcSource } from "../pc/types.ts";
 import { buildContextPack, renderContextPack } from "../context/pack.ts";
@@ -41,7 +41,12 @@ import {
   type StyleProfile,
 } from "../context/style-learn.ts";
 import { looksFactual, summarizeTopic } from "../context/topic.ts";
+import { renderTopicCards, updateTopics, type TopicCard } from "../context/topics.ts";
+import { scoreReplyOutcome } from "../context/outcomes.ts";
+import { scoreSilenceOutcome } from "../context/silence-outcomes.ts";
+import type { DbTopic } from "../db/store.ts";
 import { MemoryStore, recallMemory } from "../memory/store.ts";
+import { GroupMemoryStore, renderGroupMemory, shouldRefreshGroupMemory, summarizeGroup } from "../memory/group.ts";
 import { RuleExtractor } from "../memory/extract.ts";
 import { dreamAll } from "../memory/dream.ts";
 import { extractSemantic } from "../memory/llm.ts";
@@ -111,6 +116,99 @@ export interface AutoChatConfig {
     chats?: string[];
   };
   /**
+   * v6 Phase 1「持续在场 / 低频简报」：
+   * 有新消息、且距上次简报 ≥ minGapMs 才叫醒主模型；一次简报 = 一次唤醒，
+   * 不再每条消息一个待办。被点名（@/叫名字）时默认不排队，立刻简报。
+   *
+   * 这是 v6 里真正改「说多少」的开关；关掉退回 v5 行为（每批一个待办）。
+   */
+  briefing?: {
+    enabled?: boolean;
+    /** v6.1：topic = 按话题进展叫醒（默认）；interval = 旧的固定间隔/条数 */
+    mode?: "topic" | "interval";
+    /** 话题模式下，消息刚进来先等它落定（默认 20 秒） */
+    settleMs?: number;
+    /** 她主动开的话题多久没人接就提醒补一句（默认 10 分钟） */
+    followUpMs?: number;
+    /** 群聊两次简报的最短间隔（默认 10 分钟） */
+    minGapMs?: number;
+    /**
+     * 私聊两次简报的最短间隔（默认 3 分钟）。
+     * 私聊是直接对话，不该按群聊的节奏把她变慢；只防一问一答的乒乓。
+     */
+    dmMinGapMs?: number;
+    /** 群里至少攒够几条别人的新消息才值得叫醒主模型（默认 3；私聊 1） */
+    minNewMessages?: number;
+    dmMinNewMessages?: number;
+    /** 每个会话每小时最多简报几次（默认 4；私聊 8）。被点名也受这个上限约束 */
+    maxPerHour?: number;
+    dmMaxPerHour?: number;
+    /** 被点名时跳过「间隔/条数」限制（默认 true；每小时上限仍然生效） */
+    directedBypass?: boolean;
+    /**
+     * v6.1 对话态：如果这是「接着她的话聊」（有人 @/引用/回她，或私聊），
+     * 用下面这套更短的节奏，允许正常一来一回；群聊围观仍按上面的低频规则。
+     */
+    activeWindowMs?: number;
+    activeGapMs?: number;
+    activeMinNewMessages?: number;
+    activeMaxPerHour?: number;
+  };
+  /**
+   * v6 Phase 2：群体记忆（每 15 分钟 / 话题切换整理一次）。
+   * 生成「当前话题 / 参与人 / 答应过的事 / 没答的问题 / 群里的梗 / 人物卡」，
+   * 注入简报当背景。默认关；只影响提示词，不改发言频率。
+   */
+  groupMemory?: {
+    enabled?: boolean;
+    /** 每隔多久整理一次（默认 15 分钟） */
+    refreshMs?: number;
+    /** 话题指纹变了就提前整理（默认 true） */
+    onTopicSwitch?: boolean;
+    /** 存哪里（默认 data/memory/groups） */
+    dir?: string;
+    /** 只给这些会话整理/注入（空 = 白名单里都做）；灰度时先填测试群甲 */
+    chats?: string[];
+    /** 最近多少条消息拿去整理（默认 80） */
+    maxMessages?: number;
+    /**
+     * OpenAI 兼容接口。不填时沿用 memory.llm 的配置，再缺省百炼 qwen。
+     * 想用本机 qwen 就填 http://127.0.0.1:11434/v1 + qwen2.5:7b。
+     */
+    baseUrl?: string;
+    model?: string;
+    apiKey?: string;
+    apiKeyFile?: string;
+    timeoutMs?: number;
+  };
+  /**
+   * v6.1：多话题跟踪。用 DB 里的消息把群聊归到 2–4 条并行话题线，提示词先给话题卡，
+   * 模型选一个话题再回，而不是对最后一句做反应。需要 db.enabled。
+   */
+  topics?: {
+    enabled?: boolean;
+    /** 多久没消息算话题结束（默认 45 分钟） */
+    idleCloseMs?: number;
+    /** 同时保留几个活跃话题（默认 5） */
+    maxActive?: number;
+    /** 用本机/云端模型给话题起名（默认开；需要 DB） */
+    labelEnabled?: boolean;
+    labelRefreshMs?: number;
+    /** 命名空结果/失败后多久重试（默认 2 分钟） */
+    labelRetryMs?: number;
+    /** 同一个话题两次叫醒之间至少隔多久（默认 3 分钟；被点名/到点补话不受限） */
+    topicCooldownMs?: number;
+  };
+  /** v6 Phase 0.5：回复后的自动打分（outcomes/feedback），只采集不改行为 */
+  scoring?: {
+    enabled?: boolean;
+    /** 发完等多久再算（默认 10 分钟） */
+    waitMs?: number;
+    /** 观察窗口（默认 10 分钟） */
+    windowMs?: number;
+    maxPerTick?: number;
+  };
+  /**
    * v5 风格模仿：从群里真实聊天素材里抽「上下文→群友怎么回」，按当前对话检索几条塞进提示词。
    * 只读、纯本地；缓存 10 分钟。
    */
@@ -143,8 +241,30 @@ export const DEFAULT_AUTOCHAT: AutoChatConfig = {
   pc: { mode: "auto" },
   context: { pack: true, maxMessages: 30, breakMs: 45 * 60 * 1000 },
   memory: { enabled: false },
+  // Phase 2 默认关：先让 Phase 1 稳定，再按群灰度打开
+  groupMemory: { enabled: false, refreshMs: 15 * 60_000, onTopicSwitch: true, maxMessages: 80 },
+  topics: { enabled: true, idleCloseMs: 45 * 60_000, maxActive: 5, labelEnabled: true, labelRefreshMs: 5 * 60_000, labelRetryMs: 2 * 60_000, topicCooldownMs: 3 * 60_000 },
+  scoring: { enabled: true, waitMs: 10 * 60_000, windowMs: 10 * 60_000, maxPerTick: 10 },
   styleLearn: { enabled: true, refreshMs: 10 * 60_000, examples: 4 },
   proactive: { enabled: false, minIdleMs: 30 * 60_000, minGapMs: 90 * 60_000, maxPerDay: 4, hours: [9, 23] },
+  // v6 Phase 1：默认开低频简报（群聊 10 分钟一次起、至少攒 3 条；私聊 3 分钟）。要回 v5 就配 false。
+  briefing: {
+    enabled: true,
+    mode: "topic",
+    settleMs: 20_000,
+    followUpMs: 10 * 60_000,
+    minGapMs: 10 * 60_000,
+    dmMinGapMs: 3 * 60_000,
+    minNewMessages: 3,
+    dmMinNewMessages: 1,
+    maxPerHour: 4,
+    dmMaxPerHour: 8,
+    directedBypass: true,
+    activeWindowMs: 10 * 60_000,
+    activeGapMs: 45_000,
+    activeMinNewMessages: 1,
+    activeMaxPerHour: 10,
+  },
 };
 
 /** PC 连续读失败后的冷却：这段时间内 auto 模式不再试 PC，直接走 OCR，免得每轮都卡在同一处失败上。 */
@@ -230,6 +350,11 @@ export class AutoChat {
   /** 最近一轮实际用的感知源；还没跑过时按 ocr 算 */
   #lastSource: "pc" | "ocr" = "ocr";
   #memory: MemoryStore | null = null;
+  #groupMem: GroupMemoryStore | null = null;
+  /** 正在整理群体记忆的会话（同一会话单飞，别并发打模型） */
+  #groupBusy = new Set<string>();
+  /** 正在让模型给话题起名的会话 */
+  #topicBusy = new Set<string>();
   #extractor = new RuleExtractor();
   #extracting = new Set<string>();
   #semantic = new Set<string>();
@@ -242,10 +367,33 @@ export class AutoChat {
 
   constructor(deps: AutoChatDeps) {
     this.#d = deps;
-    this.#cfg = { ...DEFAULT_AUTOCHAT, ...deps.config };
+    this.#cfg = {
+      ...DEFAULT_AUTOCHAT,
+      ...deps.config,
+      briefing: { ...DEFAULT_AUTOCHAT.briefing, ...(deps.config?.briefing ?? {}) },
+      topics: { ...DEFAULT_AUTOCHAT.topics, ...(deps.config?.topics ?? {}) },
+      policy: { ...DEFAULT_AUTOCHAT.policy, ...(deps.config?.policy ?? {}) },
+    };
     if (this.#cfg.memory?.enabled) {
       this.#memory = new MemoryStore(
         this.#cfg.memory.dir ?? resolve(import.meta.dirname, "../../data/memory/chats"),
+      );
+    }
+    // Phase 0.4：历史 engine_gate 沉默不是模型选择，统一改 unknown（幂等）
+    if (this.#d.world.dbEnabled) {
+      const fixed = this.#d.world.reclassifyGateSilences();
+      if (fixed > 0) this.#d.eventLog?.append("note", { stage: "silence-reclassify", changed: fixed }, { src: "context" });
+    }
+    // v6 Phase 0.2：把已有 JSON 记忆补写进 DB memories（幂等），新抽取继续实时镜像
+    if (this.#memory && this.#d.world.dbEnabled) {
+      for (const chat of this.#memory.listChats()) {
+        const mem = this.#memory.load(chat);
+        this.#mirrorMemories(chat, mem.facts, mem.threads);
+      }
+    }
+    if (this.#cfg.groupMemory?.enabled) {
+      this.#groupMem = new GroupMemoryStore(
+        this.#cfg.groupMemory.dir ?? resolve(import.meta.dirname, "../../data/memory/groups"),
       );
     }
   }
@@ -270,6 +418,34 @@ export class AutoChat {
     return this.#pcFails;
   }
 
+  /**
+   * v6 Phase 0.4：待办过期（主模型既没回也没 skip）——补一条 model_skip 沉默。
+   * 这样沉默评分才有样本，也能看出模型是不是经常「看完就结束」。
+   */
+  notePendingExpired(item: { chat: string; messages?: Array<{ localId?: number; at?: number; text?: string }>; createdAt?: number; expiresAt?: number; wokeAt?: number }): void {
+    const now = Date.now();
+    const ids = (item.messages ?? [])
+      .map((m, i) => `${item.chat}:${m.localId ?? m.at ?? i}:${String(m.text ?? "").slice(0, 12)}`)
+      .filter(Boolean)
+      .slice(-20);
+    const woke = Number(item.wokeAt ?? 0) > 0;
+    const id = this.#d.world.addSilence({
+      chat: item.chat,
+      stage: woke ? "model_skip" : "engine_gate",
+      ruleReason: woke ? "待办过期：主模型没回也没跳过" : "待办过期：桥接没有唤醒（DSH/插件可能离线）",
+      thought: woke ? "看完未处理" : "未被叫醒",
+      triggerMsgIds: ids,
+      windowStart: item.createdAt ?? now,
+      windowEnd: item.expiresAt ?? now,
+      createdAt: now,
+    });
+    this.#d.eventLog?.append(
+      "note",
+      { stage: "silence-pending-expired", chat: item.chat, silenceId: id ?? null, woke },
+      { src: "handoff" },
+    );
+  }
+
   async tick(): Promise<TickResult> {
     if (this.#busy) return { acted: false, reason: "上一轮还没跑完", ms: 0, source: this.#lastSource };
     this.#busy = true;
@@ -283,6 +459,12 @@ export class AutoChat {
       return res;
     } finally {
       this.#busy = false;
+      try {
+        this.#maybeScoreReplies(Date.now());
+        this.#maybeScoreSilences(Date.now());
+      } catch {
+        /* 评分失败不影响聊天 */
+      }
     }
   }
 
@@ -750,6 +932,37 @@ export class AutoChat {
         { src: "monitor" },
       );
     }
+    // v6 Phase 2：到点/换话题时整理群体记忆（fire-and-forget，不阻塞这一拍）
+    this.#maybeGroupMemory(
+      name,
+      d.world.chat(name).seen.slice(-80).map((m) => ({
+        from: m.from,
+        text: m.text,
+        ...(m.sender ? { sender: m.sender } : {}),
+        at: m.lastSeenAt ?? m.firstSeenAt,
+      })),
+    );
+    this.#updateTopics(
+      name,
+      d.world.chat(name).seen.slice(-80).map((m) => ({
+        id: m.id,
+        from: m.from,
+        text: m.text,
+        ...(m.sender ? { sender: m.sender } : {}),
+        at: m.lastSeenAt ?? m.firstSeenAt,
+      })),
+    );
+
+    this.#maybeTopicLabels(
+      name,
+      d.world.chat(name).seen.slice(-80).map((m) => ({
+        id: m.id,
+        from: m.from,
+        text: m.text,
+        ...(m.sender ? { sender: m.sender } : {}),
+        at: m.lastSeenAt ?? m.firstSeenAt,
+      })),
+    );
 
     // 6) 决定
     const now = Date.now();
@@ -757,7 +970,28 @@ export class AutoChat {
     // 不接这一段的话：合并窗口第一拍必然判「再等等」，第二拍 fresh 已经是空，这条消息就永远
     // 不会再触发了 —— 等于永久丢消息（旧插件当年就是这么丢的，后来专门加了 flushPending）。
     const unsent = d.world.peekUnsent(name);
-    const decision = decide({ now, chat: d.world.chat(name), fresh, unsent, config: this.#cfg.policy });
+    const directedGuess = [...unsent, ...fresh].some(
+      (m) => m.from === "other" && mentionsMe(m.text, this.#cfg.policy.selfNames ?? []),
+    );
+    const conversationPre = this.#conversationState(name, d.world.chat(name).seen.slice(-120), directedGuess);
+    const topicMode = this.#briefingSettings().mode === "topic";
+    // 有活跃话题 + 这一拍有别人的新消息，就算话题在继续（即使 LLM 命名刚刷新、lastAt 还没更新）
+    const topicEngaged =
+      this.#topicEngaged(name, now) ||
+      (topicMode &&
+        this.#d.world.loadTopics(name, 1).length > 0 &&
+        [...unsent, ...fresh].some((m) => m.from === "other"));
+    const decideCfg = topicEngaged && topicMode ? { ...this.#cfg.policy, maxPerHour: 0 } : this.#cfg.policy;
+    const decision = decide({
+      now,
+      chat: d.world.chat(name),
+      fresh,
+      unsent,
+      conversationActive: conversationPre.active || topicEngaged,
+      config: decideCfg,
+    });
+    const conversation =
+      decision.directed && !conversationPre.active ? { active: true, why: "directed" as const } : conversationPre;
     this.#noteAttention(name, decision);
     d.eventLog?.append(
       "intent.decided",
@@ -766,6 +1000,8 @@ export class AutoChat {
     );
 
     if (!decision.reply) {
+      // 沉默留痕（v6）：只记「有消息在等、但这一拍决定不说」的那一类拒绝
+      this.#silence(name, decision.reason, [...unsent, ...fresh], { now });
       // 只把「暂时不处理」的攒起来（合并窗口 / 冷却 / 静默）；永久不该回的别进队列，
       // 否则它们会被每一拍重新判一次，白白烧 OCR 和次数。
       if (/合并窗口|防抖|冷却|静默|补发/.test(decision.reason)) {
@@ -819,17 +1055,33 @@ export class AutoChat {
     );
     const latestOtherText = [...batchMsgs].reverse().find((m) => m.from === "other")?.text ?? "";
     const needSearch = looksFactual(latestOtherText);
+    const lastOwn = (d.world.chat(name).ownReplies ?? []).at(-1)?.text;
+    const briefingCfg = this.#briefingSettings();
+    const groupNote = this.#groupMemoryText(name);
+    const topicNote = this.#topicNote(name);
     const brainCtx: BrainContext = {
       chat: name,
       kind: d.world.chat(name).kind,
       needsJudgment: decision.needsJudgment,
+      conversation: conversation.active ? "active" : "idle",
       ...(needSearch ? { needSearch: true } : {}),
       ...(decision.directed ? { directed: true } : {}),
+      ...(briefingCfg.enabled
+        ? {
+            briefing: true,
+            briefingMode: briefingCfg.mode,
+            ...(lastOwn ? { lastOwn } : {}),
+            briefingGapMin: Math.max(1, Math.round(this.#briefingLimits(name, conversation.active).gapMs / 60_000)),
+            newMessageCount: batchMsgs.length,
+          }
+        : {}),
       messages: batchMsgs.map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })),
       ...(ocrMemory ? { memory: ocrMemory } : {}),
       ...(d.world.chat(name).topic && !looksSensitive(d.world.chat(name).topic ?? "") ? { topic: d.world.chat(name).topic } : {}),
       ...(d.world.chat(name).wantToSay && !looksSensitive(d.world.chat(name).wantToSay ?? "") ? { wantToSay: d.world.chat(name).wantToSay } : {}),
       ...(ocrSlang.length ? { slang: ocrSlang } : {}),
+      ...(groupNote ? { groupMemory: groupNote } : {}),
+      ...(topicNote ? { topics: topicNote } : {}),
     };
 
     if (this.#cfg.handoff) {
@@ -843,6 +1095,19 @@ export class AutoChat {
         d.eventLog?.append("note", { chat: name, skip: "pending-already-open" }, { src: "handoff" });
         await this.#backToList();
         return { acted: true, chat: name, replied: false, reason: "同一会话已有待办，等主模型先处理", ms: Date.now() - t0 };
+      }
+      // v6 Phase 1：一次简报 = 一次唤醒。没到间隔就把这一波攒着，别再叫醒主模型。
+      const brief = this.#briefingGate(name, fresh, unsent, decision.directed === true, conversation.active, now);
+      if (!brief.ok) {
+        await this.#maybeCollect(name, fresh.length);
+        await this.#backToList();
+        return {
+          acted: true,
+          chat: name,
+          replied: false,
+          reason: brief.reason,
+          ms: Date.now() - t0,
+        };
       }
       this.#extractMemory(
         name,
@@ -862,6 +1127,7 @@ export class AutoChat {
         return { acted: true, chat: name, replied: false, reason: "群聊判断太频繁，这一轮不挂待办", ms: Date.now() - t0 };
       }
       d.eventLog?.append("intent.pending", { chat: name, id, reason: "交给主模型" }, { src: "handoff" });
+      this.#markBriefing(name, now);
       await this.#backToList();
       return { acted: true, chat: name, replied: false, reason: `已挂起等主模型（${id.slice(0, 8)}）`, ms: Date.now() - t0 };
     }
@@ -1134,7 +1400,9 @@ export class AutoChat {
 
     // 水位线：PC 库里本来就带时间（read.messages[].at）。只把「比上次处理过的更新」的消息当新的，
     // 历史行被重读也不会再当新消息回（2026-12-05 用户：不该靠批次限时间，时间信息本来就有）。
-    const wm = d.world.chat(name).watermarkAt ?? 0;
+    // v6：水位改由 `messages.at` 的最大值给（World.watermark 会取 JSON 与 DB 的较大值），
+    // 重启后不会因为 JSON 丢了 watermarkAt 就把整屏历史再当新消息回一遍。
+    const wm = d.world.watermark(name);
     if (wm === 0 && parsed.length > 0) {
       // 第一次见这个会话：把水位线定在「最新一条」，只把最近 5 分钟当新的，历史行不回。
       const initAt = Math.max(...parsed.map((m) => m.at ?? 0));
@@ -1159,6 +1427,36 @@ export class AutoChat {
         { src: "monitor" },
       );
     }
+    // v6 Phase 2：到点/换话题时整理群体记忆（PC 有真实时间戳，优先级更高）
+    this.#maybeGroupMemory(
+      name,
+      read.messages.map((m) => ({
+        from: m.from,
+        text: m.text,
+        ...(m.sender ? { sender: m.sender } : {}),
+        ...(m.at ? { at: m.at } : {}),
+      })),
+    );
+    this.#updateTopics(
+      name,
+      read.messages.map((m) => ({
+        id: `pc:${m.localId}`,
+        from: m.from,
+        text: m.text,
+        ...(m.sender ? { sender: m.sender } : {}),
+        at: m.at,
+      })),
+    );
+    this.#maybeTopicLabels(
+      name,
+      read.messages.map((m) => ({
+        id: `pc:${m.localId}`,
+        from: m.from,
+        text: m.text,
+        ...(m.sender ? { sender: m.sender } : {}),
+        at: m.at,
+      })),
+    );
     d.eventLog?.append(
       "pc.tick",
       {
@@ -1208,7 +1506,28 @@ export class AutoChat {
     } else if (!seenBatch || seenBatch.sig !== sigText) {
       this.#batchSig.set(name, { sig: sigText, at: now });
     }
-    const decision = decide({ now, chat: d.world.chat(name), fresh, unsent, config: policyCfg });
+    const directedGuess = [...unsent, ...fresh].some(
+      (m) => m.from === "other" && mentionsMe(m.text, this.#cfg.policy.selfNames ?? []),
+    );
+    const conversationPre = this.#conversationState(name, read.messages, directedGuess);
+    const topicMode = this.#briefingSettings().mode === "topic";
+    // 有活跃话题 + 这一拍有别人的新消息，就算话题在继续（即使 LLM 命名刚刷新、lastAt 还没更新）
+    const topicEngaged =
+      this.#topicEngaged(name, now) ||
+      (topicMode &&
+        this.#d.world.loadTopics(name, 1).length > 0 &&
+        [...unsent, ...fresh].some((m) => m.from === "other"));
+    const decideCfg = topicEngaged && topicMode ? { ...policyCfg, maxPerHour: 0 } : policyCfg;
+    const decision = decide({
+      now,
+      chat: d.world.chat(name),
+      fresh,
+      unsent,
+      conversationActive: conversationPre.active || topicEngaged,
+      config: decideCfg,
+    });
+    const conversation =
+      decision.directed && !conversationPre.active ? { active: true, why: "directed" as const } : conversationPre;
     if (decision.reply) this.#batchSig.delete(name);
     this.#noteAttention(name, decision);
     d.eventLog?.append(
@@ -1218,6 +1537,8 @@ export class AutoChat {
     );
 
     if (!decision.reply) {
+      // 沉默留痕（v6）
+      this.#silence(name, decision.reason, [...unsent, ...fresh], { now });
       if (/合并窗口|防抖|冷却|静默|补发/.test(decision.reason)) {
         // 自己的消息永远不能留在欠账里：否则下一拍永远判「最后一条是我自己发的」，
         // 整个会话被堵死（2026-12-01 测试群甲被 @ 也不回，根因之一）。
@@ -1280,13 +1601,14 @@ export class AutoChat {
         .filter((m) => m.from === "other")
         .map((m) => pcMeta.get(`${m.from}\u0000${m.text}`)?.at ?? 0),
     );
-    if (staleAfterMs > 0 && !decision.directed && newestOtherAt > 0 && Date.now() - newestOtherAt > staleAfterMs) {
+    // v6.1：旧消息不再直接拒——发送层会在超过 quoteAfterMs 时自动长按「引用」再回。
+    // （2026-12-14 用户：接话间隔长时必须引用，不能凭空接一句。）
+    if (staleAfterMs > 0 && !decision.directed && !conversation.active && !topicEngaged && newestOtherAt > 0 && Date.now() - newestOtherAt > staleAfterMs) {
       d.eventLog?.append(
-        "intent.skipped",
-        { chat: name, reason: `最新一句是 ${Math.round((Date.now() - newestOtherAt) / 60000)} 分钟前的，不翻旧账` },
+        "note",
+        { stage: "stale-will-quote", chat: name, ageMin: Math.round((Date.now() - newestOtherAt) / 60000) },
         { src: "policy" },
       );
-      return { acted: true, chat: name, replied: false, reason: "消息太旧，不翻旧账（要回就得引用）", ms: Date.now() - t0 };
     }
 
     // 话题门（v5.1）：同一话题、自己刚说过，就别每句都接；换个话题才重新开口。
@@ -1301,6 +1623,8 @@ export class AutoChat {
     if (
       chatNow.kind === "group" &&
       !decision.directed &&
+      !conversation.active &&
+      !topicEngaged &&
       sameTopic &&
       lastOwnAt > 0 &&
       Date.now() - lastOwnAt < 8 * 60_000
@@ -1310,6 +1634,7 @@ export class AutoChat {
         { chat: name, reason: `还是「${topicDigest.keywords.slice(0, 3).join("/")}」，先听他们说`, via: "pc" },
         { src: "policy" },
       );
+      this.#silence(name, "同一话题，先听", batchMsgs);
       return { acted: true, chat: name, replied: false, reason: "同一话题，先听", ms: Date.now() - t0 };
     }
     // 冷场门（2026-12-07 用户）：大家没怎么聊的时候别硬接，不是只靠时间冷却。
@@ -1325,23 +1650,38 @@ export class AutoChat {
       const activeNow = lastMsgAt > 0 && nowMs - lastMsgAt < 10 * 60_000;
       const cold = others15 <= 2;
       const selfTalk = ownShare >= 0.4;
-      if (!decision.directed && activeNow && ((cold && nowMs - ownLastAt < 30 * 60_000) || selfTalk)) {
+      if (!decision.directed && !conversation.active && !topicEngaged && activeNow && ((cold && nowMs - ownLastAt < 30 * 60_000) || selfTalk)) {
         d.eventLog?.append(
           "intent.skipped",
           { chat: name, stage: "quiet-group", reason: selfTalk ? "我说得太多了，先听" : "群里冷清，别硬接", via: "pc" },
           { src: "policy" },
         );
+        this.#silence(name, selfTalk ? "发言占比过高，先听" : "群里冷清，不硬接", batchMsgs);
         return { acted: true, chat: name, replied: false, reason: selfTalk ? "发言占比过高，先听" : "群里冷清，不硬接", ms: Date.now() - t0 };
       }
     }
     const ownTexts = new Set(
       (d.world.chat(name).ownReplies ?? []).slice(-80).map((r) => String(r.text ?? "").trim()),
     );
+    const lastOwn = (d.world.chat(name).ownReplies ?? []).at(-1)?.text;
+    const briefingCfg = this.#briefingSettings();
+    const groupNote = this.#groupMemoryText(name);
+    const topicNote = this.#topicNote(name);
     const brainCtx: BrainContext = {
       chat: name,
       kind: d.world.chat(name).kind,
       needsJudgment: decision.needsJudgment,
+      conversation: conversation.active ? "active" : "idle",
       ...(decision.directed ? { directed: true } : {}),
+      ...(briefingCfg.enabled
+        ? {
+            briefing: true,
+            briefingMode: briefingCfg.mode,
+            ...(lastOwn ? { lastOwn } : {}),
+            briefingGapMin: Math.max(1, Math.round(this.#briefingLimits(name, conversation.active).gapMs / 60_000)),
+            newMessageCount: batchMsgs.length,
+          }
+        : {}),
       messages: batchMsgs.map((m) => {
         const meta = pcMeta.get(`${m.from}\u0000${m.text}`);
         return {
@@ -1359,6 +1699,8 @@ export class AutoChat {
       ...(slang.length ? { slang } : {}),
       ...(styleLearnText ? { styleLearn: styleLearnText } : {}),
       ...(topicDigest.keywords.length ? { topicKeywords: topicDigest.keywords } : {}),
+      ...(groupNote ? { groupMemory: groupNote } : {}),
+      ...(topicNote ? { topics: topicNote } : {}),
     };
 
     if (this.#cfg.handoff) {
@@ -1370,6 +1712,17 @@ export class AutoChat {
         }
         d.eventLog?.append("note", { chat: name, skip: "pending-already-open", via: "pc" }, { src: "handoff" });
         return { acted: true, chat: name, replied: false, reason: "同一会话已有待办，等主模型先处理", ms: Date.now() - t0 };
+      }
+      // v6 Phase 1：一次简报 = 一次唤醒；没到间隔先攒着（PC 4 秒一拍，这里最容易叫太勤）
+      const brief = this.#briefingGate(name, fresh, unsent, decision.directed === true, conversation.active, now);
+      if (!brief.ok) {
+        return {
+          acted: true,
+          chat: name,
+          replied: false,
+          reason: brief.reason,
+          ms: Date.now() - t0,
+        };
       }
       // 交接模式下引擎不发消息，所以"发送后抽记忆"不会走到；在挂待办前先抽一遍
       // （这一遍只能抽到别人的事实，我自己答应的事等 /pending/reply 成功后再补）。
@@ -1384,6 +1737,7 @@ export class AutoChat {
         return { acted: true, chat: name, replied: false, reason: "群聊判断太频繁，这一轮不挂待办", ms: Date.now() - t0 };
       }
       d.world.patch(name, { topicHash: topicDigest.hash, topicKeywords: topicDigest.keywords });
+      this.#markBriefing(name, now);
       d.world.save();
       d.eventLog?.append("intent.pending", { chat: name, id, reason: "交给主模型", via: "pc" }, { src: "handoff" });
       return { acted: true, chat: name, replied: false, reason: `已挂起等主模型（${id.slice(0, 8)}）`, ms: Date.now() - t0 };
@@ -1525,6 +1879,11 @@ export class AutoChat {
         status: "open",
       });
     }
+    this.#mirrorMemories(
+      name,
+      facts,
+      topic ? [{ topic: topic.slice(0, 30), ...(summary ? { summary } : {}), status: "open" }] : [],
+    );
     if (added > 0 || topic) {
       this.#memory.save(name);
       this.#d.eventLog?.append("note", { stage: "memory-note", chat: name, facts: added, dropped, topic: topic || null }, { src: "memory" });
@@ -1668,6 +2027,8 @@ export class AutoChat {
         proactiveAt: now,
         proactiveDay: today,
         proactiveCount: count + 1,
+        // 主动搭话也算一次简报：别刚主动说完，回复简报又立刻叫醒一次
+        ...(this.#briefingSettings().enabled ? { lastBriefingAt: now } : {}),
       });
       this.#d.eventLog?.append(
         "proactive.pending",
@@ -1701,6 +2062,59 @@ export class AutoChat {
   }
 
   /** 发送成功后按规则抽一次（纯 CPU，不阻塞；同一会话单飞）。 */
+  /** v6 Phase 0.2：把自动抽取/手动写入的记忆镜像进 DB（JSON 仍是行为真源）。 */
+  #mirrorMemories(
+    name: string,
+    facts: Array<{
+      subject: string;
+      key: string;
+      value: string;
+      kind?: string;
+      confidence?: number;
+      evidence?: { quote?: string };
+    }>,
+    threads: Array<{
+      topic: string;
+      summary?: string;
+      promise?: string;
+      pendingQuestion?: { by: string; text: string };
+      status?: string;
+    }> = [],
+  ): void {
+    if (!this.#d.world.dbEnabled) return;
+    const at = Date.now();
+    for (const f of facts) {
+      this.#d.world.recordMemory({
+        chatId: name,
+        kind: String(f.kind ?? "fact"),
+        subject: f.subject,
+        key: f.key,
+        value: f.value,
+        ...(f.evidence?.quote ? { quote: String(f.evidence.quote) } : {}),
+        ...(typeof f.confidence === "number" ? { confidence: f.confidence } : {}),
+        updatedAt: at,
+      });
+    }
+    for (const t of threads) {
+      const value = [
+        t.summary ?? "",
+        t.promise ? `答应：${t.promise}` : "",
+        t.pendingQuestion ? `没答：${t.pendingQuestion.by}「${t.pendingQuestion.text}」` : "",
+      ]
+        .filter(Boolean)
+        .join("；");
+      this.#d.world.recordMemory({
+        chatId: name,
+        kind: "thread",
+        subject: t.topic,
+        key: t.status ?? "open",
+        value,
+        confidence: 1,
+        updatedAt: at,
+      });
+    }
+  }
+
   #extractMemory(
     name: string,
     messages: Array<{ from: "me" | "other" | "unknown"; text: string; sender?: string; at?: number }>,
@@ -1715,6 +2129,7 @@ export class AutoChat {
       });
       if (res.facts.length > 0) this.#memory.addFacts(name, res.facts);
       for (const t of res.threads) this.#memory.upsertThread(name, t);
+      this.#mirrorMemories(name, res.facts, res.threads);
       if (res.facts.length > 0 || res.threads.length > 0) {
         this.#memory.save(name);
         this.#d.eventLog?.append(
@@ -1750,6 +2165,7 @@ export class AutoChat {
       });
       if (res.facts.length > 0) this.#memory.addFacts(name, res.facts);
       for (const t of res.topics) this.#memory.upsertThread(name, t);
+      this.#mirrorMemories(name, res.facts, res.topics);
       if (res.facts.length || res.topics.length) {
         this.#memory.save(name);
         this.#d.eventLog?.append(
@@ -1814,6 +2230,681 @@ export class AutoChat {
     const talkValue = this.#cfg.policy.attention?.talkValue ?? 1;
     if (decision.reply) this.#d.world.spendBudget(name, decay);
     else if (decision.attentionSkip) this.#d.world.restBudget(name, this.#cfg.policy.attention?.restRounds ?? 16, talkValue);
+  }
+
+  /**
+   * v6 Phase 0.4：沉默也要留痕。引擎层拒绝（同一话题/冷场/发言占比/冷却…）写
+   * `silences(stage=engine_gate)`；触发消息的 id 与时间窗一起存，后面补 outcome 用。
+   *
+   * 幂等由 World.addSilence 的 5 分钟桶负责：4 秒一拍时同一批消息、同一个原因只落一条。
+   * 没开 DB 时这是空操作（返回 null），v5 行为不变。
+   */
+  #silence(
+    name: string,
+    reason: string,
+    trigger: Array<{ id?: string; at?: number; firstSeenAt?: number }> = [],
+    opts: { stage?: "engine_gate" | "model_skip"; thought?: string; now?: number } = {},
+  ): void {
+    const now = opts.now ?? Date.now();
+    const stage = opts.stage ?? "engine_gate";
+    const ids = trigger
+      .map((m) => (typeof m.id === "string" ? m.id : ""))
+      .filter(Boolean)
+      .slice(-20);
+    // 没有任何消息在等的拒绝（「没有新消息」「上一轮还没跑完」）不是「沉默」，不记
+    if (stage === "engine_gate" && ids.length === 0) return;
+    const times = trigger
+      .map((m) => Number(m.at ?? m.firstSeenAt ?? 0))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const id = this.#d.world.addSilence({
+      chat: name,
+      stage,
+      ruleReason: stage === "engine_gate" ? reason : undefined,
+      thought: stage === "model_skip" ? String(opts.thought ?? reason) : undefined,
+      triggerMsgIds: ids,
+      windowStart: times.length > 0 ? Math.min(...times) : now,
+      windowEnd: now,
+      createdAt: now,
+    });
+    if (id) {
+      this.#d.eventLog?.append(
+        "note",
+        { stage: "silence", chat: name, kind: stage, reason: reason.slice(0, 80), triggers: ids.length },
+        { src: "policy" },
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // v6 Phase 1：低频简报
+  // ---------------------------------------------------------------------------
+
+  /** 简报设置（默认开；关掉 = v5 的「每批一个待办」）。 */
+  #briefingSettings(): {
+    enabled: boolean;
+    mode: "topic" | "interval";
+    settleMs: number;
+    followUpMs: number;
+    minGapMs: number;
+    dmMinGapMs: number;
+    minNewMessages: number;
+    dmMinNewMessages: number;
+    maxPerHour: number;
+    dmMaxPerHour: number;
+    directedBypass: boolean;
+    activeWindowMs: number;
+    activeGapMs: number;
+    activeMinNewMessages: number;
+    activeMaxPerHour: number;
+  } {
+    const b = this.#cfg.briefing;
+    return {
+      enabled: b?.enabled !== false,
+      mode: b?.mode === "interval" ? "interval" : "topic",
+      settleMs: Math.max(0, Number(b?.settleMs ?? 20_000)),
+      followUpMs: Math.max(60_000, Number(b?.followUpMs ?? 10 * 60_000)),
+      minGapMs: Math.max(0, Number(b?.minGapMs ?? 10 * 60_000)),
+      dmMinGapMs: Math.max(0, Number(b?.dmMinGapMs ?? 3 * 60_000)),
+      minNewMessages: Math.max(1, Math.floor(Number(b?.minNewMessages ?? 3))),
+      dmMinNewMessages: Math.max(1, Math.floor(Number(b?.dmMinNewMessages ?? 1))),
+      maxPerHour: Math.max(1, Math.floor(Number(b?.maxPerHour ?? 4))),
+      dmMaxPerHour: Math.max(1, Math.floor(Number(b?.dmMaxPerHour ?? 8))),
+      directedBypass: b?.directedBypass !== false,
+      activeWindowMs: Math.max(0, Number(b?.activeWindowMs ?? 10 * 60_000)),
+      activeGapMs: Math.max(0, Number(b?.activeGapMs ?? 45_000)),
+      activeMinNewMessages: Math.max(1, Math.floor(Number(b?.activeMinNewMessages ?? 1))),
+      activeMaxPerHour: Math.max(1, Math.floor(Number(b?.activeMaxPerHour ?? 10))),
+    };
+  }
+
+  /** 这个会话该用哪档简报限制：对话态 / 围观态、群聊 / 私聊分开。 */
+  #briefingLimits(name: string, active: boolean): { gapMs: number; minNew: number; maxPerHour: number } {
+    const b = this.#briefingSettings();
+    if (active) {
+      return { gapMs: b.activeGapMs, minNew: b.activeMinNewMessages, maxPerHour: b.activeMaxPerHour };
+    }
+    return this.#d.world.chat(name).kind === "group"
+      ? { gapMs: b.minGapMs, minNew: b.minNewMessages, maxPerHour: b.maxPerHour }
+      : { gapMs: b.dmMinGapMs, minNew: b.dmMinNewMessages, maxPerHour: b.dmMaxPerHour };
+  }
+
+  /**
+   * v6.1 对话态判断：这一拍是「接着她的话聊」还是「围观群聊」。
+   *
+   * active 的条件（保守，避免把群里的热闹当成在跟她聊）：
+   *  - 私聊：对方在等回答；
+   *  - 群聊：这一批里有 @/叫名字/引用她的话；或者她 5 分钟内说过话，之后有人
+   *    引用她/@她/回了她的问题。
+   * 其余都算 idle：群里闲聊，默认不说。
+   */
+  #conversationState(
+    name: string,
+    recent: Array<{ from: string; text: string; sender?: string; at?: number; firstSeenAt?: number }>,
+    directed: boolean,
+  ): { active: boolean; why: "dm" | "directed" | "reply-to-me" | "same-partner" | "topic-continuation" | "answer-my-question" | "idle" } {
+    const chat = this.#d.world.chat(name);
+    if (chat.kind !== "group") return { active: true, why: "dm" };
+    if (directed) return { active: true, why: "directed" };
+
+    const cfg = this.#briefingSettings();
+    const lastOwn = (chat.ownReplies ?? []).at(-1);
+    if (!lastOwn || Date.now() - lastOwn.at > cfg.activeWindowMs) return { active: false, why: "idle" };
+
+    const after = (recent ?? [])
+      .filter((m) => {
+        const t = Number(m.at ?? m.firstSeenAt ?? 0);
+        return t > lastOwn.at && m.from === "other";
+      })
+      .sort((a, b) => Number(a.at ?? a.firstSeenAt ?? 0) - Number(b.at ?? b.firstSeenAt ?? 0));
+    if (after.length === 0) return { active: false, why: "idle" };
+
+    // 同一群友在她说完后 2 分钟内接着说（没引用/@ 也算）——这是最常见的一来一回。
+    // 只认「她说话前最后一个跟她说话的人」，避免把群里的热闹都算成在跟她聊。
+    const lastBefore = [...(recent ?? [])]
+      .filter((m) => {
+        const t = Number(m.at ?? m.firstSeenAt ?? 0);
+        return t <= lastOwn.at && m.from === "other" && m.sender;
+      })
+      .sort((a, b) => Number(a.at ?? a.firstSeenAt ?? 0) - Number(b.at ?? b.firstSeenAt ?? 0))
+      .at(-1);
+    const firstAfter = after[0];
+    if (lastBefore?.sender && firstAfter && String(firstAfter.sender ?? "") === String(lastBefore.sender)) {
+      const gap = Number(firstAfter.at ?? firstAfter.firstSeenAt ?? 0) - lastOwn.at;
+      if (gap >= 0 && gap <= cfg.activeWindowMs) return { active: true, why: "same-partner" };
+    }
+
+    // 换人但还在同一个话题上（关键词重合 >=2）也算对话在继续，避免「换个人接话就听不懂了」
+    const before = [...(recent ?? [])]
+      .filter((m) => Number(m.at ?? m.firstSeenAt ?? 0) <= lastOwn.at)
+      .slice(-6);
+    const beforeDigest = summarizeTopic(before.map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })));
+    const afterDigest = summarizeTopic(after.slice(0, 6).map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })));
+    const overlap = afterDigest.keywords.filter((k) => beforeDigest.keywords.includes(k)).length;
+    if (overlap >= 2) return { active: true, why: "topic-continuation" };
+
+    const selfNames = (this.#cfg.policy.selfNames ?? []).filter(Boolean);
+    const names = [...selfNames, "我"];
+    const replyToMe = after.some((m) => {
+      if (mentionsMe(m.text, selfNames)) return true;
+      const q = /\[引用\s*([^：:\]]*)[：:]/.exec(String(m.text ?? ""));
+      return Boolean(q && names.some((n) => String(q[1] ?? "").includes(n)));
+    });
+    if (replyToMe) return { active: true, why: "reply-to-me" };
+
+    const own = String(lastOwn.text ?? "").trim();
+    if (/[?？]\s*$/.test(own) || /^(在吗|在不在|怎么样|咋样|如何|为什么|为啥|谁|什么|多少|行不行|好不好)/.test(own)) {
+      return { active: true, why: "answer-my-question" };
+    }
+    return { active: false, why: "idle" };
+  }
+
+  /** 这一波先攒着：消息一条都不丢，只在真的新增时落盘/记事件。 */
+  #holdBriefing(
+    name: string,
+    fresh: SeenMessage[],
+    unsent: SeenMessage[],
+    now: number,
+    reason: string,
+    extra: Record<string, unknown> = {},
+  ): void {
+    this.#d.world.dropUnsent(name, (m) => m.from === "me");
+    const before = this.#d.world.peekUnsent(name).length;
+    const after = this.#d.world.queueUnsent(name, fresh.filter((m) => m.from === "other"));
+    const added = Math.max(0, after - before);
+    if (added > 0) {
+      this.#d.world.save();
+      this.#d.eventLog?.append(
+        "note",
+        { stage: "briefing-wait", chat: name, added, reason, ...extra },
+        { src: "policy" },
+      );
+    }
+    this.#silence(name, reason, [...unsent, ...fresh], { now });
+  }
+
+  /**
+   * 简报闸：一次简报 = 一次唤醒，但「有新消息」不等于「该说话」。
+   *
+   * 四道闸（群聊/私聊分别取值）：
+   *  1. 每小时上限（maxPerHour）：被点名也算在内，防热群刷屏；
+   *  2. 两次简报最小间隔（minGapMs）；
+   *  3. 至少攒够 N 条别人的新消息（minNewMessages）—— 一句话不值得叫醒一次；
+   *  4. 被点名可跳过 2/3（directedBypass），但仍受 1 约束。
+   *
+   * 不放行时把消息攒进欠账，记一条 engine_gate 沉默，下一拍继续攒。
+   */
+  #briefingGate(
+    name: string,
+    fresh: SeenMessage[],
+    unsent: SeenMessage[],
+    directed: boolean,
+    active: boolean,
+    now: number,
+  ): { ok: true } | { ok: false; reason: string } {
+    const b = this.#briefingSettings();
+    if (!b.enabled) return { ok: true };
+    const limits = this.#briefingLimits(name, active);
+    const chat = this.#d.world.chat(name);
+
+    // v6.1 话题模式：不再按「10 分钟 / 每小时 4 次」卡；看话题有没有新进展。
+    if (b.mode === "topic" && this.#cfg.topics?.enabled !== false && this.#d.world.dbEnabled) {
+      const topics = this.#d.world.loadTopics(name, 8) as unknown as TopicCard[];
+      if (topics.length > 0) {
+        const lastBrief = chat.lastBriefingAt ?? 0;
+        const cooldown = this.#cfg.topics?.topicCooldownMs ?? 3 * 60_000;
+        const pendingOthers = [...unsent, ...fresh].filter((m) => m && m.from === "other");
+        const followUpDue = topics.some(
+          (t) =>
+            t.status === "active" &&
+            Number(t.followUpAt ?? 0) > 0 &&
+            Number(t.followUpAt ?? 0) <= now &&
+            Number(t.lastSelfAt ?? 0) >= Number(t.lastAt ?? 0) &&
+            Number(t.lastBriefedAt ?? 0) < Number(t.followUpAt ?? 0) &&
+            // 有人已经回了，就不算「没人接」
+            !pendingOthers.some((m) => Number(m.firstSeenAt ?? 0) > Number(t.lastSelfAt ?? 0)),
+        );
+        // v6.1：同一个话题刚叫过就隔一会儿；不能每来一条消息都接。
+        // 新话题/被点名/她开的话题到点补话不受这个冷却限制。
+        const freshTopic = topics.some(
+          (t) =>
+            t.status === "active" &&
+            Number(t.lastAt ?? 0) > lastBrief &&
+            (!t.lastBriefedAt || now - Number(t.lastBriefedAt) >= cooldown),
+        );
+        if (!directed && !followUpDue && !freshTopic) {
+          return { ok: false, reason: "同一话题刚叫过，先听（没新话题/没被点名）" };
+        }
+        if (!directed && lastBrief > 0 && now - lastBrief < b.settleMs) {
+          return { ok: false, reason: `消息刚进来，等 ${Math.ceil((b.settleMs - (now - lastBrief)) / 1000)}s 再落定` };
+        }
+        return { ok: true };
+      }
+    }
+
+    // 1) 每小时上限：包括被点名。热群里连回 8 句就是这么来的。
+    const times = (chat.briefingTimes ?? []).filter((t) => now - t < 60 * 60_000);
+    if (times.length >= limits.maxPerHour) {
+      const reason = `这一小时简报次数到上限（${limits.maxPerHour} 次），先听`;
+      this.#holdBriefing(name, fresh, unsent, now, reason, { kind: "budget", maxPerHour: limits.maxPerHour });
+      return { ok: false, reason };
+    }
+
+    // 2/3) 被点名：跳过间隔与条数（但上限已经过）
+    if (directed && b.directedBypass) return { ok: true };
+
+    // 3) unsent + fresh 里别人的消息（按 id 去重）
+    const byId = new Map<string, SeenMessage>();
+    for (const m of [...unsent, ...fresh]) if (m && m.from === "other" && m.id) byId.set(m.id, m);
+    const have = byId.size;
+    if (have === 0) {
+      this.#holdBriefing(name, fresh, unsent, now, "没有新消息", { kind: "empty" });
+      return { ok: false, reason: "没有新消息" };
+    }
+
+    // 4) 间隔：到了间隔，**哪怕只有 1 条**也放行（否则零散消息永远凑不满 minNew，
+    //    会一直卡到「别人都不说了」也不叫醒主模型）。minNew 只在间隔没到时做「要不要攒着」的判断。
+    const last = chat.lastBriefingAt ?? 0;
+    const since = now - last;
+    const gapOk = last === 0 || since >= limits.gapMs;
+    if (gapOk) return { ok: true };
+
+    const remainingMs = limits.gapMs - since;
+    const gapMin = Math.max(1, Math.round(limits.gapMs / 60_000));
+    const reason =
+      have >= limits.minNew
+        ? `距上次简报不足 ${gapMin} 分钟（还差 ${Math.ceil(remainingMs / 1000)}s），先攒着`
+        : `新消息还没攒够（${have}/${limits.minNew} 条），且距上次简报不足 ${gapMin} 分钟，先攒着`;
+    this.#holdBriefing(name, fresh, unsent, now, reason, {
+      kind: have >= limits.minNew ? "gap" : "messages",
+      remainingMs,
+      gapMs: limits.gapMs,
+      have,
+      need: limits.minNew,
+      directed,
+    });
+    return { ok: false, reason };
+  }
+
+  /** 一次简报发出去了（挂上待办）：记下时间与这一小时的简报次数。 */
+  #markBriefing(name: string, now = Date.now()): void {
+    if (!this.#briefingSettings().enabled) return;
+    const chat = this.#d.world.chat(name);
+    const times = [...(chat.briefingTimes ?? []), now].filter((t) => now - t < 60 * 60_000).slice(-56);
+    this.#d.world.patch(name, { lastBriefingAt: now, briefingTimes: times });
+    this.#d.world.save();
+    if (this.#briefingSettings().mode === "topic") this.#d.world.markTopicsBriefed(name, now);
+  }
+
+  // ---------------------------------------------------------------------------
+  // v6 Phase 2：群体记忆
+  // ---------------------------------------------------------------------------
+
+  /** 取这个群的近况文本（给简报当背景）；没有 / 太旧 / 没启用时返回 undefined。 */
+  #groupMemoryText(name: string): string | undefined {
+    if (!this.#groupMem) return undefined;
+    const cfg = this.#cfg.groupMemory ?? {};
+    if (cfg.chats?.length && !cfg.chats.some((n) => sameChatName(n, name))) return undefined;
+    const gm = this.#groupMem.load(name);
+    if (!gm.updatedAt) return undefined;
+    // 一份记忆最多当 1 小时背景（或 4 个刷新周期，取大者）；太旧的不如不给
+    const freshMs = Math.max((cfg.refreshMs ?? 15 * 60_000) * 4, 60 * 60_000);
+    if (Date.now() - gm.updatedAt > freshMs) return undefined;
+    return renderGroupMemory(gm) || undefined;
+  }
+
+  /**
+   * 到点（15 分钟）或话题切换时，用模型整理一份群体记忆。
+   * fire-and-forget：不阻塞 tick；失败静默；同一会话单飞。
+   */
+  #maybeGroupMemory(
+    name: string,
+    messages: Array<{ from: "me" | "other" | "unknown"; text: string; sender?: string; at?: number }>,
+  ): void {
+    const cfg = this.#cfg.groupMemory;
+    if (!cfg?.enabled || !this.#groupMem || this.#groupBusy.has(name)) return;
+    if (cfg.chats?.length && !cfg.chats.some((n) => sameChatName(n, name))) return;
+    const recent = (messages ?? [])
+      .filter((m) => m && String(m.text ?? "").trim())
+      .slice(-(cfg.maxMessages ?? 80))
+      .map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}), ...(m.at ? { at: m.at } : {}) }));
+    // 太少不值得打一次模型
+    if (recent.length < 6) return;
+
+    const digest = summarizeTopic(recent.map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}) })));
+    const refreshMs = cfg.refreshMs ?? 15 * 60_000;
+    const current = this.#groupMem.load(name);
+    if (!shouldRefreshGroupMemory(current, digest.hash, Date.now(), refreshMs, cfg.onTopicSwitch !== false)) return;
+
+    const store = this.#groupMem;
+    const llm = this.#cfg.memory?.llm;
+    const apiKey =
+      cfg.apiKey || process.env.DASHSCOPE_API_KEY || process.env.BAILIAN_API_KEY || readKeyFile(cfg.apiKeyFile ?? llm?.apiKeyFile);
+    const timeoutMs = cfg.timeoutMs ?? llm?.timeoutMs;
+    this.#groupBusy.add(name);
+    void summarizeGroup(
+      { chat: name, messages: recent },
+      {
+        baseUrl: cfg.baseUrl ?? llm?.baseUrl ?? "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: cfg.model ?? llm?.model ?? "qwen-plus",
+        ...(apiKey ? { apiKey } : {}),
+        ...(timeoutMs ? { timeoutMs } : {}),
+      },
+    )
+      .then((next) => {
+        if (!next) return;
+        next.lastTopicHash = digest.hash;
+        store.put(name, next);
+        this.#d.eventLog?.append(
+          "note",
+          {
+            stage: "group-memory",
+            chat: name,
+            topic: next.topic ?? null,
+            participants: (next.participants ?? []).length,
+            promises: next.promises.length,
+            questions: next.questions.length,
+            memes: next.memes.length,
+            cards: next.cards.length,
+          },
+          { src: "memory" },
+        );
+      })
+      .catch(() => {
+        /* 记忆整理失败不影响聊天 */
+      })
+      .finally(() => {
+        this.#groupBusy.delete(name);
+      });
+  }
+
+  // ---------------------------------------------------------------------------
+  // v6.1 多话题跟踪
+  // ---------------------------------------------------------------------------
+
+  /**
+   * 把这一拍的新消息并进话题线（DB 里的 topics 表）。
+   * 只在启用了 DB 时工作；第一次运行会把最近 60 条补成初始话题。
+   */
+  #updateTopics(
+    name: string,
+    messages: Array<{ id?: string; from: "me" | "other" | "unknown"; text: string; sender?: string; at?: number }>,
+  ): void {
+    if (!this.#cfg.topics?.enabled || !this.#d.world.dbEnabled) return;
+    if ((messages ?? []).length === 0) return;
+    const chat = this.#d.world.chat(name);
+    const labelRefresh = this.#cfg.topics?.labelRefreshMs ?? 5 * 60_000;
+    if (chat.topicsSource === "llm" && Date.now() - (chat.topicsLabeledAt ?? 0) < labelRefresh) return;
+    const lastAt = chat.topicsProcessedAt ?? 0;
+    const pending = messages
+      .filter((m) => Number(m.at ?? 0) > lastAt || lastAt === 0)
+      .filter((m) => String(m.text ?? "").trim())
+      .slice(lastAt === 0 ? -60 : -40);
+    if (pending.length === 0) return;
+
+    const existing = this.#d.world.loadTopicsAll(name, 30) as unknown as TopicCard[];
+    const now = Date.now();
+    const next = updateTopics(existing, pending, {
+      now,
+      idleCloseMs: this.#cfg.topics?.idleCloseMs ?? 45 * 60_000,
+      maxActive: this.#cfg.topics?.maxActive ?? 5,
+      followUpMs: this.#cfg.briefing?.followUpMs ?? 10 * 60_000,
+      maxAgeMs: 3 * 60 * 60_000,
+    });
+    this.#d.world.saveTopics(name, next as unknown as DbTopic[]);
+    const maxAt = Math.max(0, ...pending.map((m) => Number(m.at ?? 0)));
+    if (maxAt > lastAt) {
+      this.#d.world.patch(name, { topicsProcessedAt: maxAt });
+      this.#d.world.save();
+    }
+  }
+
+  /**
+   * 用模型把最近一段归纳成 2–4 个并行话题（标题/摘要/关键词/参与人），写进 topics 表。
+   * 跑在群记忆同一个 LLM 配置上；15 分钟一次，fire-and-forget，失败不影响聊天。
+   */
+  #maybeTopicLabels(
+    name: string,
+    messages: Array<{ id?: string; from: "me" | "other" | "unknown"; text: string; sender?: string; at?: number }>,
+  ): void {
+    const cfg = this.#cfg.topics;
+    if (!cfg?.enabled || cfg.labelEnabled === false || !this.#d.world.dbEnabled) return;
+    if (this.#topicBusy.has(name)) return;
+    const chat = this.#d.world.chat(name);
+    if ((chat.topicsLabeledAt ?? 0) > 0 && Date.now() - (chat.topicsLabeledAt ?? 0) < (cfg.labelRefreshMs ?? 5 * 60_000)) return;
+    const recent = (messages ?? [])
+      .filter((m) => String(m.text ?? "").trim())
+      .slice(-60)
+      .map((m) => ({ from: m.from, text: m.text, ...(m.sender ? { sender: m.sender } : {}), ...(m.at ? { at: m.at } : {}) }));
+    if (recent.length < 6) return;
+
+    const gm = this.#cfg.groupMemory ?? {};
+    const llm = this.#cfg.memory?.llm;
+    // 话题命名优先用百炼 qwen4-max：比本机 4B 稳得多，且 JSON 更可靠（key 和识图共用 data/bailian-key.txt）
+    const bailianKey = process.env.BAILIAN_API_KEY || readKeyFile();
+    const baseUrl = bailianKey
+      ? "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
+      : gm.baseUrl ?? llm?.baseUrl ?? "https://dashscope.aliyuncs.com/compatible-mode/v1";
+    const model = bailianKey ? "qwen4-max" : gm.model ?? llm?.model ?? "qwen-plus";
+    const apiKey = bailianKey || gm.apiKey || process.env.DASHSCOPE_API_KEY || readKeyFile(gm.apiKeyFile ?? llm?.apiKeyFile);
+    const timeoutMs = gm.timeoutMs ?? llm?.timeoutMs;
+    this.#topicBusy.add(name);
+    void summarizeGroup(
+      { chat: name, messages: recent },
+      { baseUrl, model, ...(apiKey ? { apiKey } : {}), ...(timeoutMs ? { timeoutMs } : {}) },
+    )
+      .then((res) => {
+        if (!res?.topics || res.topics.length === 0) {
+          this.#d.eventLog?.append("note", { stage: "topics-label-empty", chat: name }, { src: "context" });
+          // 空结果别每 4 秒重试，但也不能等满 5 分钟：提前到 retry 时间点重试
+          const refresh = this.#cfg.topics?.labelRefreshMs ?? 5 * 60_000;
+          const retry = Math.max(30_000, this.#cfg.topics?.labelRetryMs ?? 2 * 60_000);
+          this.#d.world.patch(name, { topicsLabeledAt: Date.now() - Math.max(0, refresh - retry) });
+          this.#d.world.save();
+          return;
+        }
+        const now = Date.now();
+        const oldTopics = this.#d.world.loadTopicsAll(name, 40);
+        const cards = res.topics.map((t, i) => this.#topicFromLabel(name, t, i, recent, now));
+        // 模型重新命名话题时，别把她「自己开的头 / 还没补」丢了
+        for (const c of cards) {
+          const old = oldTopics.find(
+            (o) =>
+              o.title === c.title ||
+              (o.keywords ?? []).some((k) => (c.keywords ?? []).includes(k)) ||
+              (c.keywords ?? []).some((k) => (o.keywords ?? []).includes(k)),
+          );
+          if (!old) continue;
+          if (old.selfStarted) c.selfStarted = true;
+          if (old.lastSelfAt) c.lastSelfAt = old.lastSelfAt;
+          if (old.followUpAt) c.followUpAt = old.followUpAt;
+          if (old.lastBriefedAt) c.lastBriefedAt = old.lastBriefedAt;
+          if (old.selfInvolved) c.selfInvolved = true;
+          if (old.status === "active") c.status = "active";
+        }
+        // 已结束的旧话题保留在库里，重新被提起时才能回查
+        const namedTitles = new Set(cards.map((x) => x.title));
+        const closedKeep = oldTopics
+          .filter((x) => x.status === "closed" && !namedTitles.has(x.title))
+          .slice(0, 12);
+        this.#d.world.saveTopics(name, [...cards, ...closedKeep]);
+        this.#d.world.patch(name, { topicsLabeledAt: now, topicsSource: "llm" });
+        this.#d.world.save();
+        this.#d.eventLog?.append(
+          "note",
+          { stage: "topics-label", chat: name, topics: cards.length, titles: cards.map((x) => x.title).slice(0, 4) },
+          { src: "context" },
+        );
+      })
+      .catch((err) => {
+        this.#d.eventLog?.append("note", { stage: "topics-label-error", chat: name, error: (err as Error)?.message ?? String(err) }, { src: "context" });
+        const refresh = this.#cfg.topics?.labelRefreshMs ?? 5 * 60_000;
+        const retry = Math.max(30_000, this.#cfg.topics?.labelRetryMs ?? 2 * 60_000);
+        this.#d.world.patch(name, { topicsLabeledAt: Date.now() - Math.max(0, refresh - retry) });
+        this.#d.world.save();
+      })
+      .finally(() => {
+        this.#topicBusy.delete(name);
+      });
+  }
+
+  #topicFromLabel(
+    name: string,
+    t: { title: string; summary?: string; participants?: string[]; keywords?: string[] },
+    idx: number,
+    recent: Array<{ id?: string; from: "me" | "other" | "unknown"; text: string; sender?: string; at?: number }>,
+    now: number,
+  ): DbTopic {
+    const kw = (t.keywords ?? []).filter(Boolean);
+    let hits = kw.length > 0 ? recent.filter((m) => kw.some((k) => String(m.text).includes(k))) : [];
+    if (hits.length === 0) hits = recent.slice(-2);
+    const times = hits.map((m) => Number(m.at ?? 0)).filter((n) => n > 0);
+    const participants =
+      (t.participants ?? []).filter(Boolean).length > 0
+        ? t.participants!.filter(Boolean).slice(0, 6)
+        : [...new Set(hits.map((m) => (m.from === "me" ? "我" : m.sender)).filter(Boolean) as string[])].slice(0, 6);
+    return {
+      id: createHash("sha1").update(`${name}|${t.title}|${idx}`).digest("hex").slice(0, 16),
+      title: t.title.slice(0, 20),
+      ...(t.summary ? { summary: t.summary.slice(0, 100) } : {}),
+      keywords: kw.slice(0, 6),
+      participants,
+      msgIds: hits.map((m) => m.id).filter(Boolean) as string[],
+      recent: hits.slice(-2).map((m) => ({
+        who: m.from === "me" ? "我" : m.sender ? String(m.sender) : "对方",
+        text: String(m.text).slice(0, 80),
+      })),
+      startAt: times.length > 0 ? Math.min(...times) : now,
+      endAt: times.length > 0 ? Math.max(...times) : now,
+      lastAt: times.length > 0 ? Math.max(...times) : now,
+      heat: Math.max(1, hits.length),
+      selfInvolved: hits.some((m) => m.from === "me"),
+      status: "active",
+      updatedAt: now,
+    };
+  }
+
+  /**
+   * v6.1：这一拍是不是「话题在继续」——话题有新消息，或她开的话题到点没人接。
+   * 用来让 policy 跳过闭麦/最小间隔/注意力：话题有进展时不该被「刚说完 8 分钟」挡住。
+   */
+  #topicEngaged(name: string, now = Date.now()): boolean {
+    if (!this.#cfg.topics?.enabled || !this.#d.world.dbEnabled) return false;
+    const topics = this.#d.world.loadTopics(name, 8) as unknown as TopicCard[];
+    if (topics.length === 0) return false;
+    const lastBrief = this.#d.world.chat(name).lastBriefingAt ?? 0;
+    return topics.some((t) => {
+      if (t.status !== "active") return false;
+      if (Number(t.lastAt ?? 0) > lastBrief) return true;
+      return (
+        Number(t.followUpAt ?? 0) > 0 &&
+        Number(t.followUpAt ?? 0) <= now &&
+        Number(t.lastSelfAt ?? 0) >= Number(t.lastAt ?? 0) &&
+        Number(t.lastBriefedAt ?? 0) < Number(t.followUpAt ?? 0)
+      );
+    });
+  }
+
+  /** 给提示词的话题卡；没有活跃话题返回 undefined。 */
+  #topicNote(name: string): string | undefined {
+    if (!this.#cfg.topics?.enabled || !this.#d.world.dbEnabled) return undefined;
+    const topics = this.#d.world.loadTopics(name, 8) as unknown as TopicCard[];
+    for (const t of topics) {
+      if (!t.reopenedAt) continue;
+      const old = this.#d.world.searchMessages(name, t.keywords ?? [], 3, t.reopenedAt);
+      if (old.length === 0) continue;
+      t.history = old
+        .slice()
+        .reverse()
+        .map((m) => ({ who: m.fromMe ? "我" : m.senderName ? String(m.senderName) : "对方", text: String(m.text ?? "").slice(0, 80) }));
+    }
+    const text = renderTopicCards(topics, Date.now(), 4);
+    return text || undefined;
+  }
+
+  /**
+   * v6 Phase 0.4：给 10 分钟前的沉默补 outcome。
+   * 有人 @/叫名字 → wrong_missed；群里继续聊但没人找 → right；什么都没有 → unknown。
+   */
+  #maybeScoreSilences(now: number): void {
+    const cfg = this.#cfg.scoring;
+    if (cfg?.enabled === false || !this.#d.world.dbEnabled) return;
+    const wait = Math.max(60_000, cfg?.waitMs ?? 10 * 60_000);
+    const windowMs = Math.max(wait, cfg?.windowMs ?? 10 * 60_000);
+    // 沉默记录很多，且旧记录也要能回填；限 30 天，每拍多处理一些
+    const since = now - 30 * 24 * 60 * 60_000;
+    const rows = this.#d.world.unscoredSilences(since, Math.max(10, (cfg?.maxPerTick ?? 10) * 5));
+    if (rows.length === 0) return;
+    let scored = 0;
+    for (const r of rows) {
+      if (now - r.createdAt < wait) continue;
+      // engine_gate 是「闸门没放行」，不是模型主动选择沉默；大量 4 秒一拍的记录会互相重叠，
+      // 拿后面的 @ 去判会虚高成 wrong_missed。先统一标 unknown，只对 model_skip 做真判断。
+      if (r.stage === "engine_gate") {
+        this.#d.world.recordSilenceOutcome(r.id, "unknown", now);
+        scored++;
+        continue;
+      }
+      const msgs = this.#d.world.messagesAfter(r.chatId, r.createdAt, r.createdAt + windowMs, 30);
+      const out = scoreSilenceOutcome({
+        messages: msgs.map((m) => ({ text: m.text, fromMe: m.fromMe, ...(m.at ? { at: m.at } : {}) })),
+        selfNames: this.#cfg.policy.selfNames ?? [],
+        windowMs,
+      });
+      this.#d.world.recordSilenceOutcome(r.id, out.outcome, now);
+      scored++;
+    }
+    if (scored > 0) this.#d.eventLog?.append("note", { stage: "silence-outcome", chat: "*", scored }, { src: "context" });
+  }
+
+  /**
+   * v6 Phase 0.5：给 10 分钟前发出的回复打分。
+   * 只写 outcomes / feedback，不改发言行为；失败不影响聊天。
+   */
+  #maybeScoreReplies(now: number): void {
+    const cfg = this.#cfg.scoring;
+    if (cfg?.enabled === false || !this.#d.world.dbEnabled) return;
+    const wait = Math.max(60_000, cfg?.waitMs ?? 10 * 60_000);
+    const windowMs = Math.max(wait, cfg?.windowMs ?? 10 * 60_000);
+    const since = now - 24 * 60 * 60_000;
+    const rows = this.#d.world.unscoredReplies(since, cfg?.maxPerTick ?? 10);
+    if (rows.length === 0) return;
+    let scored = 0;
+    for (const r of rows) {
+      if (now - r.sentAt < wait) continue;
+      const msgs = this.#d.world.messagesAfter(r.chatId, r.sentAt, r.sentAt + windowMs, 50);
+      const out = scoreReplyOutcome({
+        replyText: r.text ?? "",
+        replyAt: r.sentAt,
+        messages: msgs.map((m) => ({
+          text: m.text,
+          fromMe: m.fromMe,
+          ...(m.at ? { at: m.at } : {}),
+          ...(m.senderName ? { sender: m.senderName } : {}),
+        })),
+        windowMs,
+        selfNames: this.#cfg.policy.selfNames ?? [],
+      });
+      this.#d.world.recordOutcome({
+        replyId: r.id,
+        features: { replies: out.replies, mentions: out.mentions, quotes: out.quotes, firstReplyMs: out.firstReplyMs ?? null },
+        score: out.score,
+        computedAt: now,
+        detail: out.detail,
+      });
+      this.#d.world.recordFeedback({
+        replyId: r.id,
+        signal: out.score >= 1 ? 1 : 0,
+        label: out.label,
+        note: out.detail,
+        source: "auto",
+        weight: out.score / 2,
+        createdAt: now,
+      });
+      scored++;
+    }
+    if (scored > 0) {
+      this.#d.eventLog?.append("note", { stage: "outcome-score", chat: "*", scored }, { src: "context" });
+    }
   }
 
   /** 自动收藏：每轮最多一次，每小时有额度；失败只记事件，不打断主流程。 */

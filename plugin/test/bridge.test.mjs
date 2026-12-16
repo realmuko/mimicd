@@ -70,6 +70,98 @@ test("prompt：群聊显示「昵称：内容」、不要求 @、带工具和待
   assert.match(prompt, /无语 2 张/);
 });
 
+test("prompt：身份契约进提示词，明确「普通状态可以、答应联机不行」", () => {
+  const prompt = formatPendingPrompt(pendingItem("id-contract"));
+  assert.match(prompt, /身份契约/);
+  assert.match(prompt, /普通的个人状态\/经历可以说/);
+  assert.match(prompt, /不能声称自己真的能和群里人一起活动/);
+  assert.match(prompt, /不能答应「算我一个」/);
+  assert.match(prompt, /是不是在答应\/声称参加我做不到的活动/);
+});
+
+test("prompt：把引擎的局面包渲染出来（时间轴/谁在回谁/你上一句）", () => {
+  const item = pendingItem("id-ctx", { context: "现在是 12-12 22:10。\n22:01 阿瓜：今晚还打么\n22:03 我：打，等我十分钟\n22:05 阿瓜：〔回 我「打」〕行" });
+  const prompt = formatPendingPrompt(item);
+  assert.match(prompt, /这段对话的局面/);
+  assert.match(prompt, /谁在回谁/);
+  assert.match(prompt, /22:03 我：打，等我十分钟/);
+  assert.match(prompt, /最新的几条原文/);
+});
+
+test("prompt：对话态 active 走正常回合，不再「默认不说」", () => {
+  const item = pendingItem("id-act", {
+    conversation: "active",
+    briefing: true,
+    briefingGapMin: 1,
+    newMessageCount: 1,
+    lastOwn: "打，等我十分钟",
+  });
+  const prompt = formatPendingPrompt(item);
+  assert.match(prompt, /对话态：进行中/);
+  assert.match(prompt, /接着你上一句的一来一回/);
+  assert.match(prompt, /一次只回一个回合/);
+  assert.match(prompt, /别用放之四海而皆准的俏皮话/);
+  assert.match(prompt, /不超过 100 字/);
+  assert.doesNotMatch(prompt, /1\) 不说话（默认）/);
+});
+
+test("prompt：有图片时提示调 wechat_read_image，并说清 which 用法", () => {
+  const item = pendingItem("id-img", {
+    messages: [{ from: "other", text: "[图片]", sender: "阿瓜" }],
+  });
+  const prompt = formatPendingPrompt(item);
+  assert.match(prompt, /wechat_read_image/);
+  assert.match(prompt, /默认看最后一张/);
+  assert.match(prompt, /别猜内容/);
+});
+
+test("prompt：多话题卡进提示词，要求先选话题再回", () => {
+  const item = pendingItem("id-topics", {
+    topics: "群里现在同时在聊这些：\n[1] 显卡涨价（阿瓜 · 2 条）\n    阿瓜：显卡又涨价了\n[2] 团建改期（小李 · 1 条）\n    小李：团建改到周末",
+  });
+  const prompt = formatPendingPrompt(item);
+  assert.match(prompt, /群里正在聊（可能同时有好几个话题/);
+  assert.match(prompt, /显卡涨价/);
+  assert.match(prompt, /团建改期/);
+  assert.match(prompt, /先选一个话题/);
+  assert.match(prompt, /不要在一个回复里挨个接/);
+});
+
+test("prompt：话题模式不写死 10 分钟，按话题进展接", () => {
+  const item = pendingItem("id-tmode", {
+    briefing: true,
+    briefingMode: "topic",
+    topics: "群里现在同时在聊这些：\n[1] 显卡涨价（阿瓜 · 2 条）",
+  });
+  const prompt = formatPendingPrompt(item);
+  assert.match(prompt, /话题有新进展/);
+  assert.match(prompt, /不按固定间隔/);
+  assert.match(prompt, /不要复述\/同义改写/);
+  assert.match(prompt, /复述\/同义改写不算推进/);
+  assert.doesNotMatch(prompt, /引擎大约每 10 分钟/);
+});
+
+test("prompt：引擎预读的图片描述会直接给模型，不再要求它自己调工具", () => {
+  const item = pendingItem("id-img2", {
+    messages: [{ from: "other", text: "[图片]", sender: "阿瓜" }],
+    imageNote: "一张微信聊天截图：群里在聊显卡涨价，阿瓜发了一张价格表。",
+  });
+  const prompt = formatPendingPrompt(item);
+  assert.match(prompt, /图片内容（引擎已经先看了/);
+  assert.match(prompt, /显卡涨价/);
+  assert.doesNotMatch(prompt, /必须先调用 wechat_read_image/);
+});
+
+test("prompt：自动识图失败时明确说没读出，不让模型猜", () => {
+  const item = pendingItem("id-img3", {
+    messages: [{ from: "other", text: "[图片]", sender: "阿瓜" }],
+    imageError: "这一屏没看到对方发的图片",
+  });
+  const prompt = formatPendingPrompt(item);
+  assert.match(prompt, /图片没读出来/);
+  assert.match(prompt, /别猜图里是什么/);
+});
+
 test("prompt：私聊用「对方」，不出现群聊接话引导", () => {
   const prompt = formatPendingPrompt(
     pendingItem("id-9", { kind: "dm", chat: "阿杰", needsJudgment: false, messages: [{ from: "other", text: "hi" }] }),
@@ -77,6 +169,32 @@ test("prompt：私聊用「对方」，不出现群聊接话引导", () => {
   assert.match(prompt, /「对方」是聊天对象/);
   assert.match(prompt, /对方：hi/);
   assert.doesNotMatch(prompt, /不用等 @/);
+});
+
+test("prompt：简报模式第一动作是「不说（默认）/ 接一句」，且不再劝她别沉默", () => {
+  const item = pendingItem("id-brief", {
+    briefing: true,
+    lastOwn: "刚刚说过一句",
+    briefingGapMin: 5,
+    newMessageCount: 6,
+  });
+  const prompt = formatPendingPrompt(item, { 无语: 2 });
+
+  assert.match(prompt, /这次是「简报」，不是必须回的消息/);
+  assert.match(prompt, /1\) 不说话（默认）/);
+  assert.match(prompt, /直接结束本轮，不调用任何工具/);
+  assert.match(prompt, /2\) 接一句/);
+  assert.match(prompt, /你上一条发的是：「刚刚说过一句」/);
+  assert.match(prompt, /6 条新消息/);
+  assert.match(prompt, /直接结束本轮，不用调任何工具/);
+  assert.doesNotMatch(prompt, /但也别反过来一直不吭声/, "简报模式不能再给「必须接」的推力");
+  assert.match(prompt, /id-brief/);
+});
+
+test("prompt：非简报模式保持 v5 的接话引导", () => {
+  const prompt = formatPendingPrompt(pendingItem("id-old"));
+  assert.match(prompt, /但也别反过来一直不吭声/);
+  assert.match(prompt, /不想回就调用 wechat_skip_pending/);
 });
 
 test("pickNewItems 跳过见过的 id", () => {
