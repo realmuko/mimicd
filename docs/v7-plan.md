@@ -250,3 +250,12 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
   - helper 的 click 现在允许点到窗口下方但在桌面屏幕内的坐标（仍然拒绝超出屏幕）。
   - 流程开始先向下滚 15 格回到最新消息（之前失败可能停在半空）；目标不在当前屏才向上滚查找更早消息。
   - `pickQuoteMenuItem` 的文本清洗现在会剥掉 OCR 把菜单图标读成的 `@` 等符号，并能从「复制」项推断被截断的「引用」。
+
+### v7.0 第四阶段 — PC 收藏表情实际发送（19:22 真机成功）
+
+- 真机摸清 PC 表情面板：输入栏笑脸 (414,755) → 面板底部♡收藏 tab (289,705) → 1102×801 窗口截图里是 5 列×5 行的收藏网格（首格中心约 (176,194)，格距 (110,108)，单格 100×92）。
+- 新 `src/act/pc-sticker.ts`：`PcStickerSender` 先核对/切换会话 → 点笑脸 → 点收藏 tab → 窗口截图 decode → `findStickerCells`（PC 网格）→ 用 `stickerFeatures` 对 622 条库做直方图匹配 → `pickPcStickerCandidate` 只在 mood/tags 真正匹配的候选里挑（不会拿别的情绪凑数）→ 点格子 → `PcDbSentVerifier.verifySticker` 轮询本地库的 `from=me && localId>baseline && type=表情` → 确认后 `markSent/save`。
+- 安全：点格子前任何失败 `not_sent`（交手机兜底）；点格子后查不到库只 `unknown`，绝不回退手机防双发。
+- 真机结果（19:22）：`pc-sticker.pick {cells:25, matched:25, chosen:…, score:0.975}` → `pc-db-verify.sticker-sent {localId:22707, attempt:1}` → `pc-sticker.sent`；截图里看到我们发的狗头表情气泡。
+- daemon 接线：纯表情请求（无文字 + stickerMood）与「PC 文字成功后的补充表情」都先试 PC；`not_sent` 回退原手机技能，`unknown` 不重发。事件：`sticker-only-pc-sent` / `sticker-after-pc-sent` / `sticker-pc-fallback-phone` / `*-pc-unknown`。
+- 辅助改动：helper 的 `click` 在弹窗抢走前台时仍可点（例如表情面板是独立 popup）；`scroll` 支持负数（向下回到底部）；`sent-verify` 增加 `outgoingStickerAfter` / `verifySticker`。

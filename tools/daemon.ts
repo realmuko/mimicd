@@ -46,6 +46,7 @@ import { createPcSource } from "../src/pc/source.ts";
 import { WindowsWechatUi } from "../src/pc/windows-ui.ts";
 import { PcDbSentVerifier, type PcSendBaseline } from "../src/pc/sent-verify.ts";
 import { PcWechatTextSender } from "../src/act/pc-ui.ts";
+import { PcStickerSender } from "../src/act/pc-sticker.ts";
 import { sendTextWithFallback, type PcSendAttempt, type PcTextSender } from "../src/act/pc-send.ts";
 import { createOcrChatSwitcher } from "../src/act/pc-switcher.ts";
 
@@ -711,6 +712,35 @@ async function sendReply(
  * 来判断能不能走 PC。PC 把文字发成功之后，仍按手机原路径的概率/冷却闸，决定要不要
  * 让手机**只补发一个表情**（text 为空，不会再发一遍文字）。
  */
+interface PcStickerAttemptLite {
+  status: "sent" | "not_sent" | "unknown";
+  reason?: string;
+  entryId?: string;
+  slot?: number;
+}
+
+/** PC 表情发送（收藏面板 → 按情绪匹配库里那张 → 点格子 → 本地库确认）。 */
+async function trySendPcSticker(chat: string, mood: string): Promise<PcStickerAttemptLite> {
+  if (!pcSendRig || pcSendMode === "phone") return { status: "not_sent", reason: "PC 发送未启用" };
+  if (stickers.size === 0) return { status: "not_sent", reason: "表情库为空" };
+  const rig = pcSendRig;
+  const baseline = await rig.dbVerifier.snapshot(chat);
+  if (!baseline) return { status: "not_sent", reason: "PC 本地库取不到发送前水位" };
+  const sender = new PcStickerSender({
+    ui: rig.winUi,
+    ocr: rig.titleOcr,
+    library: stickers,
+    workDir: pcShotsDir,
+    switchChat: rig.switchChat,
+    log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "pc-send" }),
+  });
+  try {
+    return await sender.sendSticker(chat, mood, async () => await rig.dbVerifier.verifySticker(baseline));
+  } catch (err) {
+    return { status: "unknown", reason: `PC 表情发送异常：${String((err as Error)?.message ?? err).slice(0, 160)}` };
+  }
+}
+
 async function sendReplyInner(
   chat: string,
   kind: ReplyKind,
@@ -718,6 +748,31 @@ async function sendReplyInner(
   const text = (kind.text ?? "").trim();
   const quoteText = String(kind.quoteText ?? "").trim();
   const isQuote = quoteText.length > 0;
+  // 只发表情（没有文字）：也先走 PC 收藏面板；点格子之前明确失败才回退原来的手机技能。
+  const pureMood = kind.stickerMood?.trim();
+  if (pcSendRig && pcSendMode !== "phone" && text.length === 0 && pureMood) {
+    const pcSticker = await trySendPcSticker(chat, pureMood);
+    if (pcSticker.status === "sent") {
+      lastStickerAt.set(chat, Date.now());
+      eventLog.append(
+        "note",
+        { stage: "sticker-only-pc-sent", chat, mood: pureMood, id: pcSticker.entryId ?? null, slot: pcSticker.slot ?? null },
+        { src: "handoff" },
+      );
+      return { ok: true, textSent: false, stickerSent: true, mood: pureMood };
+    }
+    if (pcSticker.status === "unknown") {
+      const reason = `PC 表情发送后未确认：${pcSticker.reason ?? "未知原因"}`;
+      eventLog.append("note", { stage: "sticker-only-pc-unknown", chat, mood: pureMood, reason }, { src: "handoff" });
+      return { ok: false, reason, textSent: false, stickerSent: false, mood: pureMood };
+    }
+    eventLog.append(
+      "note",
+      { stage: "sticker-pc-fallback-phone", chat, mood: pureMood, reason: pcSticker.reason ?? null },
+      { src: "handoff" },
+    );
+    return sendReplyInnerPhone(chat, { stickerMood: pureMood });
+  }
   if (pcSendRig && pcSendMode !== "phone" && text.length > 0) {
     // 引用回复仍按原手机路径的语义：引用 + 整段正文一条消息，不再拆段。
     const segments = isQuote
@@ -811,6 +866,31 @@ async function sendReplyInner(
       );
       return { ok: true, textSent: true, stickerSent: false, mood };
     }
+    const pcSticker = await trySendPcSticker(chat, mood);
+    if (pcSticker.status === "sent") {
+      lastStickerAt.set(chat, Date.now());
+      eventLog.append(
+        "note",
+        { stage: "sticker-after-pc-sent", chat, mood, id: pcSticker.entryId ?? null, slot: pcSticker.slot ?? null },
+        { src: "handoff" },
+      );
+      return { ok: true, textSent: true, stickerSent: true, mood };
+    }
+    if (pcSticker.status === "unknown") {
+      const reason = `文字已发，PC 表情发送后未确认：${pcSticker.reason ?? "未知原因"}`;
+      eventLog.append(
+        "note",
+        { stage: "sticker-after-pc-unknown", chat, textSent: true, stickerSent: false, mood, reason },
+        { src: "handoff" },
+      );
+      // 可能已经发出去了；绝不能走手机重发（会双发表情）。文字本身已成功。
+      return { ok: true, textSent: true, stickerSent: false, mood, reason };
+    }
+    eventLog.append(
+      "note",
+      { stage: "sticker-pc-fallback-phone", chat, mood, reason: pcSticker.reason ?? null },
+      { src: "handoff" },
+    );
     const stickerOnly = await sendReplyInnerPhone(chat, { stickerMood: mood });
     if (!stickerOnly.ok) {
       const reason = `文字已发，表情没发出去：${stickerOnly.reason ?? "未知原因"}`;

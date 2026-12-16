@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { PcDbSentVerifier, outgoingAfter, normalizeMessageText } from "../src/pc/sent-verify.ts";
+import { PcDbSentVerifier, outgoingAfter, outgoingStickerAfter, normalizeMessageText } from "../src/pc/sent-verify.ts";
 
 function msg(over = {}) {
   return { localId: 1, text: "你好", from: "me", at: 1000, ...over };
@@ -34,6 +34,18 @@ test("引用回复：库里文本是「[引用 …] 正文」，quote 模式按�
   assert.equal(outgoingAfter(msgs, "测试引用正文", 1, { quote: true }).localId, 5);
   assert.equal(outgoingAfter(msgs, "不是正文", 1, { quote: true }), undefined);
   assert.equal(outgoingAfter(msgs, "测试引用正文", 5, { quote: true }), undefined);
+});
+
+test("表情回查：只认 baseline 之后 from=me 且 type=表情 的新消息", () => {
+  const msgs = [
+    msg({ localId: 1, text: "[表情]", type: "表情" }),
+    msg({ localId: 6, text: "[表情]", type: "表情", from: "other" }),
+    msg({ localId: 7, text: "纯文字", type: "文本" }),
+    msg({ localId: 8, text: "[表情]", type: "表情" }),
+  ];
+  assert.equal(outgoingStickerAfter(msgs, 5).localId, 8);
+  assert.equal(outgoingStickerAfter(msgs.slice(0, 3), 5), undefined);
+  assert.equal(outgoingStickerAfter(msgs, 8), undefined);
 });
 
 function fakeSource({ chats = [{ id: "c1", name: "测试群", kind: "group", unread: 0, lastText: "", lastFrom: "other", lastAt: 0 }], messagesByCall, healthOk = true, readReason = null } = {}) {

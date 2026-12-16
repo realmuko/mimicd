@@ -50,6 +50,11 @@ export function outgoingAfter(
   });
 }
 
+/** 点完表情后回查：baseline 之后有没有 from=me 的「表情」消息。 */
+export function outgoingStickerAfter(messages: PcMessage[], baselineMaxLocalId: number): PcMessage | undefined {
+  return messages.find((m) => m.from === "me" && m.localId > baselineMaxLocalId && m.type === "表情");
+}
+
 type MaybeReadReason = PcReadResult & { reason?: string };
 
 export class PcDbSentVerifier {
@@ -106,6 +111,28 @@ export class PcDbSentVerifier {
       }
     }
     this.#log("pc-db-verify.unknown", { chat: baseline.chat.name, chars: normalizeMessageText(text).length, attempts: this.#attempts });
+    return "unknown";
+  }
+
+  /** 表情发送后的轮询回查（与文字同样：只有确实看到新消息才 sent，否则 unknown）。 */
+  async verifySticker(baseline: PcSendBaseline): Promise<PcDeliveryEvidence> {
+    for (let i = 0; i < this.#attempts; i++) {
+      if (i > 0) await this.#sleep(this.#pollMs);
+      try {
+        const h = await this.#source.health();
+        if (!h?.ok) continue;
+        const res = (await this.#source.readChat(baseline.chat, this.#tail)) as MaybeReadReason;
+        if (res.reason) continue;
+        const hit = outgoingStickerAfter(res.messages, baseline.maxLocalId);
+        if (hit) {
+          this.#log("pc-db-verify.sticker-sent", { chat: baseline.chat.name, localId: hit.localId, attempt: i + 1 });
+          return "sent";
+        }
+      } catch (err) {
+        this.#log("pc-db-verify.error", { chat: baseline.chat.name, error: String((err as Error)?.message ?? err).slice(0, 160) });
+      }
+    }
+    this.#log("pc-db-verify.sticker-unknown", { chat: baseline.chat.name, attempts: this.#attempts });
     return "unknown";
   }
 }
