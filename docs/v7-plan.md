@@ -151,3 +151,14 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
   - helper `type` 每步校验：Set-Clipboard 后读回原文再 Ctrl+V；Set/Get/读回失败会明确 `ok:false`。
   - 14:13 用 helper 清掉残留草稿，截图 `D:\dsh-upgrade\pc-cleared.png` 确认输入框回到占位符。
 - 待办：重启加载新 `pc-ui.ts` 后再次 `/say` 验证 200 + `pc-send.result=sent`；然后再看是否需要补 live fallback 验证。
+
+#### Round 4 verified — daemon 内 PC 发送首次真机成功
+
+- 14:17:45 再次 ctl restart（run `r-20261216-141745-d133`）；watcher/daemon 均为 High integrity。14:18 用 `/say` 给「测试群甲」发单段文本「电脑端已经接上了」：
+  - HTTP 200 `{ok:true, chat:"测试群甲", text:"电脑端已经接上了"}`
+  - 事件链：`pc-send.attempt` → `pc-ui.typed` → `pc-db-verify.sent {localId:22139, attempt:1}` → `pc-ui.sent` → `pc-send.result {status:"sent"}` → `send.succeeded {via:"proactive", text:"电脑端已经接上了"}`。
+  - 原手机路径的表情闸仍正常工作：`sticker-mood-fallback {mood:"无语"}` → `sticker-gate {skipped:"chance", chance:0.35}`（这次没补表情，也没有手机发送动作）。
+  - 截图 `D:\mimicd\data\pc-ui\pc-ui-1797401878584-ghrgnf-after.png`（本地副本 `D:\deepseek harness\out\dsh-upgrade\pc-send-v7-success.png`）可见 14:18 绿色气泡「电脑端已经接上了」，只出现一条，输入框已清空。
+- 这是 **v7 daemon 内 PC 优先发送**第一次真机端到端成功：`/say` → `sendReplyInner` → 发送路由器 → `PcWechatTextSender` → 系统输入 → PC 库确认 → `send.succeeded`。目前生产配置 `pcSend.mode="auto"` 已生效，自动聊天会按此路径走。
+- 未做：live 手机兜底（`pc-send.result=not_sent` + `fallback` 的真实事件）还只有单测；`switchChat` 未实现（当前打开的 PC 会话不是目标时会 not_sent → 手机兜底，功能上可用但 PC 覆盖率低）；多段文本、引用、显式表情还是走手机。
+- 环境改动备忘：`mimicd-watchdog` 计划任务 RunLevel 改为 Highest（因为微信是 High integrity，Medium 的 daemon 发 SendInput 会被 UIPI 拦）。如果以后改回 Limited，PC 发送会失效（不会错误发送，会走 unknown/兜底）。
