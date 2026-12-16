@@ -717,11 +717,15 @@ async function sendReplyInner(
 ): Promise<{ ok: boolean; reason?: string; textSent?: boolean; stickerSent?: boolean; mood?: string }> {
   const text = (kind.text ?? "").trim();
   const quoteText = String(kind.quoteText ?? "").trim();
-  if (pcSendRig && pcSendMode !== "phone" && text.length > 0 && quoteText.length === 0) {
-    const segments = splitReplySegments(text, {
-      ...(replyCfg.segmentsMax > 0 ? { maxSegments: replyCfg.segmentsMax } : { maxSegments: 0 }),
-    });
-    if (segments.length > 1) {
+  const isQuote = quoteText.length > 0;
+  if (pcSendRig && pcSendMode !== "phone" && text.length > 0) {
+    // 引用回复仍按原手机路径的语义：引用 + 整段正文一条消息，不再拆段。
+    const segments = isQuote
+      ? [text]
+      : splitReplySegments(text, {
+          ...(replyCfg.segmentsMax > 0 ? { maxSegments: replyCfg.segmentsMax } : { maxSegments: 0 }),
+        });
+    if (!isQuote && segments.length > 1) {
       eventLog.append(
         "note",
         { stage: "reply-segments", chat, n: segments.length, lens: describeSegments(segments), via: "pc" },
@@ -747,7 +751,8 @@ async function sendReplyInner(
             ocr: rig.titleOcr,
             workDir: pcShotsDir,
             switchChat: rig.switchChat,
-            verifySent: async () => (baseline ? await rig.dbVerifier.verify(baseline, t) : "unknown"),
+            ...(isQuote ? { quoteText } : {}),
+            verifySent: async () => (baseline ? await rig.dbVerifier.verify(baseline, t, { quote: isQuote }) : "unknown"),
             log: logPc,
           });
           return uiSender.sendText(c, t);
@@ -760,10 +765,10 @@ async function sendReplyInner(
         mode: pcSendMode,
         pc: pcTextSender,
         phone: async () => {
-          phoneResult = await sendReplyInnerPhone(chat, { text: remaining.join("\n") });
+          phoneResult = await sendReplyInnerPhone(chat, { ...kind, text: remaining.join("\n") });
           return phoneResult;
         },
-        verifyByPcDb: async () => (baseline ? await rig.dbVerifier.verify(baseline, segment) : "unknown"),
+        verifyByPcDb: async () => (baseline ? await rig.dbVerifier.verify(baseline, segment, { quote: isQuote }) : "unknown"),
         log: logPc,
       });
       if (routed.via === "phone") {
@@ -780,6 +785,9 @@ async function sendReplyInner(
       }
       sent++;
       remaining.shift();
+    }
+    if (isQuote) {
+      eventLog.append("note", { stage: "reply-quote", chat, quote: quoteText.slice(0, 40), ok: true, via: "pc" }, { src: "handoff" });
     }
     // 全部段都由 PC 发出。后续只可能补一个表情（走原来的手机表情通道）。
     const mood = kind.stickerMood ?? (replyCfg.stickerFallback ? inferMood(text) : undefined);

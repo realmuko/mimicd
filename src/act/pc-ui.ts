@@ -17,6 +17,7 @@ import { join } from "node:path";
 
 import type { PcSendAttempt, PcTextSender } from "./pc-send.ts";
 import type { Rect } from "../image/image.ts";
+import { pickQuoteBubble, pickQuoteMenuItem, quoteBubbleRegion, quoteTextScore } from "./pc-quote.ts";
 
 /** WindowsWechatUi 满足这个最小接口；单测用假对象。 */
 export interface PcUiActions {
@@ -53,6 +54,8 @@ export interface PcUiTextSenderOptions {
   inputPoint?: (w: number, h: number) => { x: number; y: number };
   /** 可选：当前打开的会话不是目标时切会话。返回后仍会重新截图+OCR 核对。 */
   switchChat?: (chat: string) => Promise<{ ok: boolean; reason?: string }>;
+  /** 可选：引用回复时要引用的原消息。设置后先右键这条收到的消息 → 点「引用」，再输入正文。 */
+  quoteText?: string;
   /** 发送后确认；不给的话按过 Enter 后只能返回 unknown。 */
   verifySent?: (ctx: { chat: string; text: string; beforePng: Buffer; afterPng: Buffer; width: number; height: number }) => Promise<"sent" | "not_sent" | "unknown">;
   sleep?: (ms: number) => Promise<void>;
@@ -130,6 +133,7 @@ export class PcWechatTextSender implements PcTextSender {
   readonly #pressEnter: boolean;
   readonly #inputPoint: (w: number, h: number) => { x: number; y: number };
   readonly #switchChat?: (chat: string) => Promise<{ ok: boolean; reason?: string }>;
+  readonly #quoteText?: string;
   readonly #verifySent?: PcUiTextSenderOptions["verifySent"];
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #log: (stage: string, detail: Record<string, unknown>) => void;
@@ -142,6 +146,7 @@ export class PcWechatTextSender implements PcTextSender {
     this.#pressEnter = opts.pressEnter ?? true;
     this.#inputPoint = opts.inputPoint ?? ((w, h) => ({ x: Math.round(w * (520 / 1102)), y: Math.round(h * (650 / 801)) }));
     this.#switchChat = opts.switchChat;
+    this.#quoteText = opts.quoteText;
     this.#verifySent = opts.verifySent;
     this.#sleep = opts.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.#log = opts.log ?? (() => undefined);
@@ -199,6 +204,60 @@ export class PcWechatTextSender implements PcTextSender {
       }
     }
 
+    let armedQuote = false;
+    if (this.#quoteText) {
+      if (!this.#ui.rightClick) return notSent("PC 驱动没有右键能力，引用回复改走手机");
+      let bubble: { row: { x: number; y: number; w: number; h: number }; score: number } | null = null;
+      try {
+        const rr = await this.#ocr.recognize(shot.png, quoteBubbleRegion(shot.w, shot.h));
+        bubble = pickQuoteBubble(rr.lines ?? [], this.#quoteText, shot.w);
+      } catch (err) {
+        return notSent(`引用目标 OCR 失败：${String((err as Error)?.message ?? err).slice(0, 160)}`);
+      }
+      if (!bubble) return notSent("引用原文不在当前 PC 屏幕可见区域");
+      const rx = Math.round(bubble.row.x + bubble.row.w / 2);
+      const ry = Math.round(bubble.row.y + bubble.row.h / 2);
+      const rc = await this.#ui.rightClick(rx, ry);
+      if (!rc.ok) return notSent(`右键消息失败：${rc.error ?? "unknown"}`);
+      await this.#sleep(350);
+      const menuShot = await capture("quote-menu");
+      if ("error" in menuShot) {
+        await this.#closeQuoteMenu();
+        return notSent(`右键菜单截图失败：${menuShot.error}`);
+      }
+      let menuLines: Array<{ text: string; x: number; y: number; w: number; h: number }> = [];
+      try {
+        menuLines = (await this.#ocr.recognize(menuShot.png)).lines ?? [];
+      } catch {
+        /* 下面按找不到菜单项处理 */
+      }
+      const item = pickQuoteMenuItem(menuLines);
+      if (!item) {
+        await this.#closeQuoteMenu();
+        return notSent("右键菜单里没找到「引用」项");
+      }
+      const mc = await this.#ui.click(Math.round(item.x + item.w / 2), Math.round(item.y + item.h / 2));
+      if (!mc.ok) {
+        await this.#closeQuoteMenu();
+        return notSent(`点击「引用」失败：${mc.error ?? "unknown"}`);
+      }
+      await this.#sleep(500);
+      const armedShot = await capture("quote-armed");
+      if ("error" in armedShot) return unknown(`已点引用但截图失败，引用状态未确认：${armedShot.error}`);
+      let armedText = "";
+      try {
+        armedText = (await this.#ocr.recognize(armedShot.png, composerRegion(armedShot.w, armedShot.h))).text ?? "";
+      } catch (err) {
+        return unknown(`已点引用但输入框确认 OCR 失败：${String((err as Error)?.message ?? err).slice(0, 160)}`);
+      }
+      if (quoteTextScore(this.#quoteText, armedText) < 0.78) {
+        return unknown("已点引用但 OCR 没确认到引用条（已停止，未输入/未按 Enter）");
+      }
+      this.#log("pc-ui.quote-armed", { chat, quoteChars: this.#quoteText.length });
+      shot = armedShot;
+      armedQuote = true;
+    }
+
     const pt = this.#inputPoint(shot.w, shot.h);
     const clicked = await this.#ui.click(pt.x, pt.y);
     if (!clicked.ok) return notSent(`点击输入框失败：${clicked.error ?? "unknown"}`);
@@ -226,6 +285,7 @@ export class PcWechatTextSender implements PcTextSender {
       );
     }
     this.#log("pc-ui.typed", { chat, chars: text.length });
+    if (armedQuote) this.#log("pc-ui.quote-typed", { chat, chars: text.length });
 
     if (!this.#pressEnter) {
       return unknown("演练模式：文字已在输入框，没有按 Enter（不能算已发送）");
@@ -261,6 +321,16 @@ export class PcWechatTextSender implements PcTextSender {
     } catch (err) {
       this.#log("pc-ui.clear-draft", { ok: false, error: String((err as Error)?.message ?? err).slice(0, 160) });
       return false;
+    }
+  }
+
+  /** 关闭右键菜单（ESC 在菜单打开时只关菜单；不要在无菜单时按，会隐藏主窗）。 */
+  async #closeQuoteMenu(): Promise<void> {
+    try {
+      await this.#ui.key("ESC");
+      this.#log("pc-ui.quote-menu-close", { ok: true });
+    } catch (err) {
+      this.#log("pc-ui.quote-menu-close", { ok: false, error: String((err as Error)?.message ?? err).slice(0, 120) });
     }
   }
 }

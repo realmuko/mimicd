@@ -28,6 +28,14 @@ test("normalizeMessageText：行尾/首尾空白归一", () => {
   assert.equal(normalizeMessageText("  a\r\nb  "), "a\nb");
 });
 
+test("引用回复：库里文本是「[引用 …] 正文」，quote 模式按正文后缀确认", () => {
+  const msgs = [msg({ localId: 5, text: "[引用 群友甲：原消息] 测试引用正文" })];
+  assert.equal(outgoingAfter(msgs, "测试引用正文", 1), undefined, "普通精确匹配不认引用前缀");
+  assert.equal(outgoingAfter(msgs, "测试引用正文", 1, { quote: true }).localId, 5);
+  assert.equal(outgoingAfter(msgs, "不是正文", 1, { quote: true }), undefined);
+  assert.equal(outgoingAfter(msgs, "测试引用正文", 5, { quote: true }), undefined);
+});
+
 function fakeSource({ chats = [{ id: "c1", name: "测试群", kind: "group", unread: 0, lastText: "", lastFrom: "other", lastAt: 0 }], messagesByCall, healthOk = true, readReason = null } = {}) {
   let calls = 0;
   const reads = [];

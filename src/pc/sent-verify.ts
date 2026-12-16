@@ -33,10 +33,21 @@ export function normalizeMessageText(text: string): string {
   return String(text ?? "").replace(/\r\n/g, "\n").trim();
 }
 
-export function outgoingAfter(messages: PcMessage[], text: string, baselineMaxLocalId: number): PcMessage | undefined {
+export function outgoingAfter(
+  messages: PcMessage[],
+  text: string,
+  baselineMaxLocalId: number,
+  opts: { quote?: boolean } = {},
+): PcMessage | undefined {
   const want = normalizeMessageText(text);
   if (!want) return undefined;
-  return messages.find((m) => m.from === "me" && m.localId > baselineMaxLocalId && normalizeMessageText(m.text) === want);
+  return messages.find((m) => {
+    if (m.from !== "me" || m.localId <= baselineMaxLocalId) return false;
+    const got = normalizeMessageText(m.text);
+    if (got === want) return true;
+    // 引用回复在本地库里的文本是「[引用 某人：原话] 回复正文」；正文必须原样在末尾。
+    return Boolean(opts.quote && got.includes("[引用") && got.endsWith(want));
+  });
 }
 
 type MaybeReadReason = PcReadResult & { reason?: string };
@@ -77,7 +88,7 @@ export class PcDbSentVerifier {
   }
 
   /** 轮询回查。只有「确实看到自己的消息且 localId 超过 baseline」才返回 sent，否则 unknown。 */
-  async verify(baseline: PcSendBaseline, text: string): Promise<PcDeliveryEvidence> {
+  async verify(baseline: PcSendBaseline, text: string, opts: { quote?: boolean } = {}): Promise<PcDeliveryEvidence> {
     for (let i = 0; i < this.#attempts; i++) {
       if (i > 0) await this.#sleep(this.#pollMs);
       try {
@@ -85,7 +96,7 @@ export class PcDbSentVerifier {
         if (!h?.ok) continue;
         const res = (await this.#source.readChat(baseline.chat, this.#tail)) as MaybeReadReason;
         if (res.reason) continue;
-        const hit = outgoingAfter(res.messages, text, baseline.maxLocalId);
+        const hit = outgoingAfter(res.messages, text, baseline.maxLocalId, opts);
         if (hit) {
           this.#log("pc-db-verify.sent", { chat: baseline.chat.name, localId: hit.localId, attempt: i + 1 });
           return "sent";
