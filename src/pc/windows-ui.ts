@@ -133,6 +133,11 @@ export class WindowsWechatUi {
     return this.#call("click", ["-X", String(Math.round(x)), "-Y", String(Math.round(y))]);
   }
 
+  /** 右键窗口截图像素坐标（用于消息气泡上下文菜单，如「引用」）。 */
+  async rightClick(x: number, y: number): Promise<WindowsUiActionResult> {
+    return this.#call("rclick", ["-X", String(Math.round(x)), "-Y", String(Math.round(y))]);
+  }
+
   /** 粘贴一段 Unicode 文本到当前焦点输入框（会改写剪贴板）。 */
   async typeText(text: string): Promise<WindowsUiActionResult> {
     return this.#call("type", ["-TextB64", Buffer.from(text, "utf8").toString("base64")]);

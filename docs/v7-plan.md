@@ -225,3 +225,11 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - `wechat_read_image` 的手动工具调用只传 `chat/which`，原来永远不会命中 PC 缓存快路径（自动识图会带 localId/hash）。现在 `readImage` 先按会话名在 `PcSource.listChats` 找会话、读最近图片消息，补出 `md5(会话 id)+localId+at`，再试 `findLocalImage`。
   - 实测一次手动 `/observe/image` 调用：`read-image-pc-lookup {localId:22567, ok:true}`，但该消息的 PC 缓存里没有缩略图 → `findLocalImage` 返回 null，仍按原逻辑退回手机并失败（说明「有缓存才更快，没缓存仍要手机兜底」）。
 - PC 文字已发送成功、随后手机补表情失败时：PC 分支现在返回 `ok:true`（`textSent:true, stickerSent:false, reason`）并落 `sticker-after-pc-failed` 事件；不再让 `/say` 返回 422、自动聊天记成整条 `send.failed`（之前实测踩到过）。手机原生发送路径的同样语义未改。
+
+### v7.0 第四阶段 — 引用回复（进行中：已摸清 PC 菜单）
+
+- 在 PC 上对**收到的**消息气泡右键，菜单中有「引用」；点击后输入框上方出现「发送者：原消息」引用条，再输入正文按 Enter 才发送。自己发的右侧气泡右键没有「引用」。
+- 已实现底层能力：
+  - helper 增加 `rclick`（右键菜单），`WindowsWechatUi.rightClick(x,y)`；
+  - `src/act/pc-quote.ts`：把聊天正文 OCR 行与待引用原文做容错匹配（长句容忍个别 OCR 错字，短句必须精确/包含）、只挑左侧气泡、右键菜单里精确找「引用」项；`test/pc-quote.test.mjs` 4 个测试。
+- 真机手工验证了「右键收到的气泡 → 点引用 → 输入框出现引用条」；之后清掉了引用条，**还未把完整引用发送接进 daemon**，下一步做安全编排（右键找不到/菜单 OCR 失败 → 手机兜底；引用条确认后再输入正文；发送后 DB 核对应允许引用前缀）。

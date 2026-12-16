@@ -23,6 +23,8 @@ export interface PcUiActions {
   focus(): Promise<{ ok: boolean; error?: string; x?: number; y?: number; w?: number; h?: number }>;
   screenshot(outPath: string): Promise<{ ok: boolean; error?: string; path?: string; x?: number; y?: number; w?: number; h?: number }>;
   click(x: number, y: number): Promise<{ ok: boolean; error?: string }>;
+  /** 右键菜单（引用回复需要）。没有该能力的假对象可以省略。 */
+  rightClick?(x: number, y: number): Promise<{ ok: boolean; error?: string }>;
   typeText(text: string): Promise<{ ok: boolean; error?: string }>;
   key(key: "ENTER" | "ESC"): Promise<{ ok: boolean; error?: string }>;
   /** 清掉当前输入框的草稿（不发出去）。没有这个能力时，操作器只能报告草稿可能残留。 */

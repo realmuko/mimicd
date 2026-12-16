@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory=$true)]
-  [ValidateSet('info','focus','shot','click','type','key','clear','resize')]
+  [ValidateSet('info','focus','shot','click','rclick','type','key','clear','resize')]
   [string]$Action,
   [string]$Out = '',
   [int]$X = 0,
@@ -142,6 +142,16 @@ try {
     [PcUiWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 60
     [PcUiWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Write-Output ("{`"ok`":true,`"screenX`":" + ($r.Left + $X) + ",`"screenY`":" + ($r.Top + $Y) + "}")
+    exit 0
+  }
+  if ($Action -eq 'rclick') {
+    if ($X -lt 0 -or $Y -lt 0 -or $X -ge $w -or $Y -ge $ht) { throw 'CLICK_OUT_OF_WINDOW' }
+    [void][PcUiWin]::SetCursorPos($r.Left + $X, $r.Top + $Y)
+    Start-Sleep -Milliseconds 80
+    [PcUiWin]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 60
+    [PcUiWin]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
     Write-Output ("{`"ok`":true,`"screenX`":" + ($r.Left + $X) + ",`"screenY`":" + ($r.Top + $Y) + "}")
     exit 0
   }
