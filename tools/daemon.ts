@@ -46,6 +46,7 @@ import { WindowsWechatUi } from "../src/pc/windows-ui.ts";
 import { PcDbSentVerifier, type PcSendBaseline } from "../src/pc/sent-verify.ts";
 import { PcWechatTextSender } from "../src/act/pc-ui.ts";
 import { sendTextWithFallback, type PcSendAttempt, type PcTextSender } from "../src/act/pc-send.ts";
+import { createOcrChatSwitcher } from "../src/act/pc-switcher.ts";
 
 function arg(name: string, fallback = ""): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -299,6 +300,7 @@ interface PcSendRig {
   winUi: WindowsWechatUi;
   titleOcr: Ocr;
   dbVerifier: PcDbSentVerifier;
+  switchChat: (chat: string) => Promise<{ ok: boolean; reason?: string }>;
 }
 let pcSendRig: PcSendRig | null = null;
 if (pcSendMode !== "phone") {
@@ -307,12 +309,20 @@ if (pcSendMode !== "phone") {
   } else {
     try {
       mkdirSync(pcShotsDir, { recursive: true });
+      const winUi = new WindowsWechatUi();
+      const titleOcr = new Ocr({ script: resolve(fileConfig.ocrScript ?? "tools/ocr/ocr.ps1"), workDir: join(dataDir, "tmp"), scale: 2 });
       pcSendRig = {
-        winUi: new WindowsWechatUi(),
-        titleOcr: new Ocr({ script: resolve(fileConfig.ocrScript ?? "tools/ocr/ocr.ps1"), workDir: join(dataDir, "tmp"), scale: 2 }),
+        winUi,
+        titleOcr,
         dbVerifier: new PcDbSentVerifier(pc, {
           attempts: pcSendCfg.verifyAttempts ?? 5,
           pollMs: pcSendCfg.verifyPollMs ?? 700,
+          log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "pc-send" }),
+        }),
+        switchChat: createOcrChatSwitcher({
+          ui: winUi,
+          ocr: titleOcr,
+          workDir: pcShotsDir,
           log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "pc-send" }),
         }),
       };
@@ -720,6 +730,7 @@ async function sendReplyInner(
             ui: rig.winUi,
             ocr: rig.titleOcr,
             workDir: pcShotsDir,
+            switchChat: rig.switchChat,
             verifySent: async () => (baseline ? await rig.dbVerifier.verify(baseline, t) : "unknown"),
             log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "pc-send" }),
           });

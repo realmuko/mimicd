@@ -1,12 +1,14 @@
 param(
   [Parameter(Mandatory=$true)]
-  [ValidateSet('info','focus','shot','click','type','key','clear')]
+  [ValidateSet('info','focus','shot','click','type','key','clear','resize')]
   [string]$Action,
   [string]$Out = '',
   [int]$X = 0,
   [int]$Y = 0,
   [string]$TextB64 = '',
-  [string]$Key = ''
+  [string]$Key = '',
+  [int]$TargetW = 1102,
+  [int]$TargetH = 801
 )
 
 # ASCII-only on purpose: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
@@ -29,6 +31,7 @@ public class PcUiWin {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
   [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
@@ -42,7 +45,6 @@ public class PcUiWin {
       try {
         var p = System.Diagnostics.Process.GetProcessById((int)pid);
         if (p.ProcessName.IndexOf("Weixin", StringComparison.OrdinalIgnoreCase) < 0) return true;
-        if (!IsWindowVisible(h)) return true;
         var cls = new StringBuilder(200); GetClassName(h, cls, 200);
         if (cls.ToString().IndexOf("QWindowIcon") < 0) return true;
         RECT r; GetWindowRect(h, out r);
@@ -69,6 +71,12 @@ public class PcUiWin {
     RECT b = Bounds(main);
     return "{\"ok\":true,\"fgHwnd\":" + fg.ToInt64() + ",\"fgProcess\":\"" + pn.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\",\"fgTitleLen\":" + tit.Length + ",\"wechatHwnd\":" + main.ToInt64() + ",\"wechatX\":" + b.Left + ",\"wechatY\":" + b.Top + ",\"wechatW\":" + (b.Right-b.Left) + ",\"wechatH\":" + (b.Bottom-b.Top) + ",\"isWechatForeground\":" + ((fg == main && main != IntPtr.Zero) ? "true" : "false") + "}";
   }
+  public static void Resize(IntPtr h, int targetW, int targetH) {
+    RECT d = Bounds(h); RECT w; GetWindowRect(h, out w);
+    int dw = (w.Right - w.Left) - (d.Right - d.Left);
+    int dh = (w.Bottom - w.Top) - (d.Bottom - d.Top);
+    MoveWindow(h, w.Left, w.Top, targetW + dw, targetH + dh, true);
+  }
 }
 "@
 [void][PcUiWin]::SetProcessDPIAware()
@@ -94,6 +102,17 @@ try {
     $b = [PcUiWin]::Bounds($h)
     $ok = ($f -and $fg -eq $h)
     Write-Output ("{`"ok`":" + $(if ($ok) { 'true' } else { 'false' }) + ",`"hwnd`":" + $h.ToInt64() + ",`"fgHwnd`":" + $fg.ToInt64() + ",`"w`":" + ($b.Right-$b.Left) + ",`"h`":" + ($b.Bottom-$b.Top) + ",`"x`":" + $b.Left + ",`"y`":" + $b.Top + "}")
+    exit 0
+  }
+  if ($Action -eq 'resize') {
+    $win = Get-Main
+    [void][PcUiWin]::ShowWindow($win, 9)
+    [void][PcUiWin]::SetForegroundWindow($win)
+    Start-Sleep -Milliseconds 200
+    [PcUiWin]::Resize($win, $TargetW, $TargetH)
+    Start-Sleep -Milliseconds 500
+    $b = [PcUiWin]::Bounds($win)
+    Write-Output (@{ ok = $true; x = $b.Left; y = $b.Top; w = ($b.Right-$b.Left); h = ($b.Bottom-$b.Top) } | ConvertTo-Json -Compress)
     exit 0
   }
   $h = Get-Main
