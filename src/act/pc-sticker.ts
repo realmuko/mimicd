@@ -183,31 +183,61 @@ export class PcStickerSender {
       return { status: "not_sent", reason: `点收藏 tab 失败：${tabClick.error ?? "unknown"}` };
     }
     await this.#sleep(500);
-    const panel = await this.#capture("panel");
-    if ("error" in panel) {
-      await this.#dismissPanel(w, h);
-      return { status: "not_sent", reason: `表情面板截图失败：${panel.error}` };
+    // 一屏只有 25 格（实测一屏 5 列×5 行）；找不到情绪就滚轮向下翻屏，最多 6 屏。
+    const MAX_SCREENS = 6;
+    let chosen: PcStickerCandidate | undefined;
+    let lastCells = 0;
+    let lastMatched = 0;
+    let screens = 0;
+    let prevPng: Buffer | undefined;
+    for (let s = 0; s < MAX_SCREENS; s++) {
+      const panel = await this.#capture(s === 0 ? "panel" : `panel-${s}`);
+      if ("error" in panel) {
+        await this.#dismissPanel(w, h);
+        return { status: "not_sent", reason: `表情面板截图失败：${panel.error}` };
+      }
+      let bmp: Bitmap;
+      try {
+        bmp = decode(panel.png);
+      } catch (err) {
+        await this.#dismissPanel(w, h);
+        return { status: "not_sent", reason: `表情面板截图解码失败：${String((err as Error)?.message ?? err).slice(0, 120)}` };
+      }
+      const cells = findStickerCells(bmp, PC_STICKER_GRID);
+      const candidates = matchPcStickerCells(bmp, this.#library);
+      chosen = pickPcStickerCandidate(candidates, mood, { now: this.#now(), avoidRecentMs: 20 * 60 * 1000 });
+      screens = s + 1;
+      lastCells = cells.length;
+      lastMatched = candidates.length;
+      this.#log("pc-sticker.scan", {
+        chat,
+        mood,
+        screen: s,
+        cells: cells.length,
+        matched: candidates.length,
+        chosen: chosen ? chosen.entry.id : null,
+      });
+      if (chosen || s === MAX_SCREENS - 1 || !this.#ui.scroll) break;
+      // 到最后了滚也滚不动 → 截图会完全一样，别空转。
+      if (prevPng && panel.png.equals(prevPng)) break;
+      prevPng = panel.png;
+      const sc = await this.#ui.scroll(Math.round(w * 0.36), Math.round(h * 0.5), -3);
+      this.#log("pc-sticker.scroll", { chat, mood, screen: s, notches: -3, ok: sc.ok });
+      if (!sc.ok) break;
+      await this.#sleep(650);
     }
-    let bmp: Bitmap;
-    try {
-      bmp = decode(panel.png);
-    } catch (err) {
-      await this.#dismissPanel(w, h);
-      return { status: "not_sent", reason: `表情面板截图解码失败：${String((err as Error)?.message ?? err).slice(0, 120)}` };
-    }
-    const candidates = matchPcStickerCells(bmp, this.#library);
-    const chosen = pickPcStickerCandidate(candidates, mood, { now: this.#now(), avoidRecentMs: 20 * 60 * 1000 });
     this.#log("pc-sticker.pick", {
       chat,
       mood,
-      cells: findStickerCells(bmp, PC_STICKER_GRID).length,
-      matched: candidates.length,
+      cells: lastCells,
+      matched: lastMatched,
+      screens,
       chosen: chosen ? chosen.entry.id : null,
       score: chosen ? Math.round(chosen.score * 1000) / 1000 : undefined,
     });
     if (!chosen) {
       await this.#dismissPanel(w, h);
-      return { status: "not_sent", reason: `PC 收藏当前屏没有匹配情绪「${mood}」的表情` };
+      return { status: "not_sent", reason: `PC 收藏前 ${screens} 屏没有匹配情绪「${mood}」的表情` };
     }
     const cx = Math.round(chosen.cell.rect.x + chosen.cell.rect.w / 2);
     const cy = Math.round(chosen.cell.rect.y + chosen.cell.rect.h / 2);

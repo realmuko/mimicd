@@ -259,3 +259,4 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - 真机结果（19:22）：`pc-sticker.pick {cells:25, matched:25, chosen:…, score:0.975}` → `pc-db-verify.sticker-sent {localId:22707, attempt:1}` → `pc-sticker.sent`；截图里看到我们发的狗头表情气泡。
 - daemon 接线：纯表情请求（无文字 + stickerMood）与「PC 文字成功后的补充表情」都先试 PC；`not_sent` 回退原手机技能，`unknown` 不重发。事件：`sticker-only-pc-sent` / `sticker-after-pc-sent` / `sticker-pc-fallback-phone` / `*-pc-unknown`。
 - 辅助改动：helper 的 `click` 在弹窗抢走前台时仍可点（例如表情面板是独立 popup）；`scroll` 支持负数（向下回到底部）；`sent-verify` 增加 `outgoingStickerAfter` / `verifySticker`。
+- 19:28 加了收藏面板翻页（每屏 25 格，最多扫 6 屏）：找不到情绪就用滚轮在面板内向下滚 3 格（`ui.scroll(...,-3)`，helper 的 `scroll` 现在也允许 popup 抢走前台），每次滚动后截图重新走同一套 5×5 网格匹配；截图和上一屏完全相同（到底了）就提前停。真机用首屏没有的情绪「委屈」测：screen 0/1 `chosen:null`，screen 2 `chosen:a788bd…` score 0.985 → `pc-db-verify.sticker-sent {localId:22709, attempt:1}` → `pc-sticker.sent`。点完格子面板自动关闭。

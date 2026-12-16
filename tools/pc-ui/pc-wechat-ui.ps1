@@ -133,7 +133,7 @@ try {
     Write-Output ("{`"ok`":true,`"path`":`"" + $Out.Replace('\','\\') + "`",`"x`":" + $r.Left + ",`"y`":" + $r.Top + ",`"w`":" + $w + ",`"h`":" + $ht + "}")
     exit 0
   }
-  if ($Action -ne 'click' -and [PcUiWin]::GetForegroundWindow() -ne $h) {
+  if ($Action -notin @('click', 'scroll') -and [PcUiWin]::GetForegroundWindow() -ne $h) {
     Write-Output '{"ok":false,"error":"FOREGROUND_REQUIRED"}'
     exit 0
   }
