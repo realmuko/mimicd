@@ -1,6 +1,6 @@
 # v7.0：PC 优先操作（开发中）
 
-> 2026-12-16 开工。分支 `feat/v7`（从 `wip/v6-worktree-20261216` 切出，v7 动工前基线 606 个测试全过）。
+> 2026-12-16 开工。分支 `feat/v7`（从开工快照切出，v7 动工前基线 606 个测试全过）。
 > 本文是交接文档：**状态以这里为准**，不要看到「测试通过」就当成 v7 已上线。
 
 ## 目标（ta 定的方向）
@@ -88,13 +88,13 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 ## 回滚
 
 - 发送路由器默认不接管现有 `sendReplyInner`；任何问题直接回退 `pcSend.mode = "phone"`（或删掉配置）。
-- v7 开工前基线：commit `ca271a9`（`wip/v6-worktree-20261216`，606 tests green）。
+- v7 开工前基线：commit `202d9d4`（开工快照，606 tests green）。
 - 笔记本 v7 部署前快照：`D:\dsh-upgrade\mimicd-laptop-before-v7-20261216.zip`（1.6MB，2026-12-16 创建）。
 - 远端分支：`origin/feat/v7` 已推送（含基线快照 commit）。
 
 ## 2026-12-16 P0 进展
 
-- git：`feat/v7` 从 `wip/v6-worktree-20261216` 切出。基线 606 tests 全过；`src/act/pc-send.ts` + `test/pc-send.test.mjs` 新增 12 个测试全过。
+- git：`feat/v7` 从开工快照 `202d9d4` 切出。基线 606 tests 全过；`src/act/pc-send.ts` + `test/pc-send.test.mjs` 新增 12 个测试全过。
 - Windows 驱动 `src/pc/windows-ui.ts` 包 `tools/pc-ui/pc-wechat-ui.ps1`（PowerShell P/Invoke，只做动作）：
   - 真机（Node 子进程在笔记本交互会话里调用）验证：`focus` 成功；`shot` 得到与 CUA 相同的 1102×801 窗口坐标（DWM extended frame）；
   - 真机走完 `focus → click(520,650) → typeText("PC 操作层测试") → key("ENTER")`，测试群甲出现绿色气泡「PC 操作层测试」，只按一次 Enter（13:40 截图核对）。测试文本会写剪贴板，后续要补恢复。
@@ -218,4 +218,10 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - 审计发现 tracked 文件里有真实群名/昵称/本机 SSH 示例（主要是 v6/v7 文档与测试用真实名字）；没有发现 tracked 的真实 API key / wxid（`git grep` 扫描 `sk-*`、`ghp_`、Bearer 常量等均无）。
 - 已把 tracked 文件中出现的真实群名/联系人名/个人昵称替换成「测试群甲 / 测试群乙 / alice / 测试账号 / 测试群友甲」等占位符；docs 中引用的真实 OCR 读残例子也同步改成泛化写法，测试继续通过。
 - `.gitignore` 增加 `_deploy-bak-*`：部署脚本在仓库根生成的本机配置备份（含真实 wxid / 群名，可能还有 token）永远不入库。
-- 本轮清理覆盖 feat/v7 上的提交历史；更早的 main/feat/v6 上已有的历史未动。
+- 之后另一个子会话做了**全仓库历史重写**：5 个 heads（main / feat/v6 / feat/v7 / feat/pc-read / fix/page-detection-watchdog）和 17 个 annotated tags 全部 force-push；30 个敏感源词在全部 753 个 blob、131 个 commit message、17 个 tag message 中 0 命中；feat/v7 新 tip 回归 648/648 通过。当前 tips：main `f2687fc`、feat/v6 `d4f54be`、feat/v7 `03a2121`、feat/pc-read `4b6056c`、fix/page-detection-watchdog `e4d6449`。
+
+### PC 路径补丁（手动看图 + 文字成功后表情失败语义）
+
+- `wechat_read_image` 的手动工具调用只传 `chat/which`，原来永远不会命中 PC 缓存快路径（自动识图会带 localId/hash）。现在 `readImage` 先按会话名在 `PcSource.listChats` 找会话、读最近图片消息，补出 `md5(会话 id)+localId+at`，再试 `findLocalImage`。
+  - 实测一次手动 `/observe/image` 调用：`read-image-pc-lookup {localId:22567, ok:true}`，但该消息的 PC 缓存里没有缩略图 → `findLocalImage` 返回 null，仍按原逻辑退回手机并失败（说明「有缓存才更快，没缓存仍要手机兜底」）。
+- PC 文字已发送成功、随后手机补表情失败时：PC 分支现在返回 `ok:true`（`textSent:true, stickerSent:false, reason`）并落 `sticker-after-pc-failed` 事件；不再让 `/say` 返回 422、自动聊天记成整条 `send.failed`（之前实测踩到过）。手机原生发送路径的同样语义未改。

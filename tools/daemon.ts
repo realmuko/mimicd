@@ -9,6 +9,7 @@
 
 import { readFileSync, mkdirSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { createHash } from "node:crypto";
 
 import { Adb, AdbError, classifyDeviceError } from "../src/device/adb.ts";
 import { InjectorClient } from "../src/device/injector.ts";
@@ -39,7 +40,7 @@ import { startDaemonServer, type DaemonState } from "../src/daemon/server.ts";
 import { PendingQueue, type PendingItem } from "../src/daemon/pending.ts";
 import { openDb, type MimicdDb } from "../src/db/index.ts";
 import { HttpBrain, ScriptedBrain, type Brain } from "../src/brain/brain.ts";
-import { inQuietHours, type PolicyConfig } from "../src/policy/policy.ts";
+import { inQuietHours, sameChatName, type PolicyConfig } from "../src/policy/policy.ts";
 import type { PcConfig, PcSource } from "../src/pc/types.ts";
 import { createPcSource } from "../src/pc/source.ts";
 import { WindowsWechatUi } from "../src/pc/windows-ui.ts";
@@ -702,8 +703,8 @@ async function sendReply(
 /**
  * v7.0：PC 优先的文本发送入口。
  *
- * 第一版灰度范围故意很小：只接管「单段、无引用、模型没显式指定表情」的纯文本；
- * 其他情况完全走原来的手机路径（行为不变）。调用方已经持有 send 互斥锁，
+ * 接管「无引用的纯文本」（单段/多段；模型显式给表情或兜底表情都行——文字走 PC，
+ * 表情仍按原手机表情通道补发）。引用和「只发表情」仍走原来的手机路径。调用方已经持有 send 互斥锁，
  * 这里的手机兜底直接调 sendReplyInnerPhone，不再重复拿锁。
  *
  * 注意 inferMood 永远会返回一个兜底值（无语），所以不能用「推断出的 mood 为空」
@@ -716,7 +717,7 @@ async function sendReplyInner(
 ): Promise<{ ok: boolean; reason?: string; textSent?: boolean; stickerSent?: boolean; mood?: string }> {
   const text = (kind.text ?? "").trim();
   const quoteText = String(kind.quoteText ?? "").trim();
-  if (pcSendRig && pcSendMode !== "phone" && text.length > 0 && quoteText.length === 0 && kind.stickerMood === undefined) {
+  if (pcSendRig && pcSendMode !== "phone" && text.length > 0 && quoteText.length === 0) {
     const segments = splitReplySegments(text, {
       ...(replyCfg.segmentsMax > 0 ? { maxSegments: replyCfg.segmentsMax } : { maxSegments: 0 }),
     });
@@ -781,9 +782,9 @@ async function sendReplyInner(
       remaining.shift();
     }
     // 全部段都由 PC 发出。后续只可能补一个表情（走原来的手机表情通道）。
-    const mood = replyCfg.stickerFallback ? inferMood(text) : undefined;
+    const mood = kind.stickerMood ?? (replyCfg.stickerFallback ? inferMood(text) : undefined);
     if (mood === undefined) return { ok: true, textSent: true, stickerSent: false };
-    eventLog.append("note", { stage: "sticker-mood-fallback", chat, mood }, { src: "handoff" });
+    if (kind.stickerMood === undefined) eventLog.append("note", { stage: "sticker-mood-fallback", chat, mood }, { src: "handoff" });
     const last = lastStickerAt.get(chat) ?? 0;
     const cooldownMs = replyCfg.stickerCooldownMin * 60 * 1000;
     const cooling = cooldownMs > 0 && Date.now() - last < cooldownMs;
@@ -804,7 +805,11 @@ async function sendReplyInner(
     }
     const stickerOnly = await sendReplyInnerPhone(chat, { stickerMood: mood });
     if (!stickerOnly.ok) {
-      return { ok: false, reason: `文字已发，表情没发出去：${stickerOnly.reason ?? "未知原因"}`, textSent: true, stickerSent: false, mood };
+      const reason = `文字已发，表情没发出去：${stickerOnly.reason ?? "未知原因"}`;
+      eventLog.append("note", { stage: "sticker-after-pc-failed", chat, textSent: true, stickerSent: false, mood, reason }, { src: "handoff" });
+      // PC 文字已经真发出去了：不能让上层把它当整条失败（否则 /say 返回 422、自动聊天的 send.failed
+      // 都可能让人误以为文字没发而重试）。文字成功以 ok:true 记，表情失败只留在 reason/事件里。
+      return { ok: true, textSent: true, stickerSent: false, mood, reason };
     }
     return { ok: true, textSent: true, stickerSent: Boolean(stickerOnly.stickerSent), mood };
   }
@@ -1061,15 +1066,40 @@ async function readImage(
   which?: number,
   opts: { localId?: number; hash?: string; at?: number } = {},
 ): Promise<{ ok: boolean; text?: string; reason?: string; kind?: string; rect?: { x: number; y: number; w: number; h: number } }> {
+  let hash = opts.hash;
+  let localId = opts.localId;
+  let at = opts.at;
+  // 手动调 wechat_read_image 时插件只传 chat/which，没有 localId/hash：
+  // 从 PC 本地库最近的图片消息里补全，让「按需看图」也优先走 PC 缓存快路径。
+  if ((!hash || !localId) && pc) {
+    try {
+      const chats = await pc.listChats(80);
+      const summary = chats.find((c) => sameChatName(c.name, chat) || c.id === chat);
+      if (summary) {
+        const read = await pc.readChat(summary, 160);
+        const imgs = read.messages.filter((m) => m.from === "other" && (m.text.startsWith("[图片") || m.type === "图片"));
+        const want = Math.max(1, Math.round(Number(which) || 1));
+        const m = imgs[imgs.length - want];
+        if (m) {
+          hash = createHash("md5").update(String(summary.id)).digest("hex");
+          localId = m.localId;
+          at = m.at || at;
+          eventLog.append("note", { stage: "read-image-pc-lookup", chat, which: want, localId: m.localId, ok: true }, { src: "handoff" });
+        }
+      }
+    } catch (err) {
+      eventLog.append("note", { stage: "read-image-pc-lookup", chat, error: String((err as Error)?.message ?? err) }, { src: "handoff" });
+    }
+  }
   // PC 快路径：缓存里的缩略图是明文 jpg，文件名带 local_id，直接看，2 秒内出结果。
-  if (opts.hash && opts.localId) {
-    const hit = findLocalImage(opts.hash, opts.localId, { ...(opts.at ? { at: opts.at } : {}) });
+  if (hash && localId) {
+    const hit = findLocalImage(hash, localId, { ...(at ? { at } : {}) });
     if (hit) {
       try {
         const r = await vision.describeFile(hit.path);
         eventLog.append(
           "note",
-          { stage: "read-image-pc", chat, localId: opts.localId, ok: r.ok, chars: r.text.length, file: hit.path },
+          { stage: "read-image-pc", chat, localId, ok: r.ok, chars: r.text.length, file: hit.path },
           { src: "handoff" },
         );
         if (r.ok) return { ok: true, text: r.text, kind: "pc-image" };
