@@ -162,3 +162,10 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - 这是 **v7 daemon 内 PC 优先发送**第一次真机端到端成功：`/say` → `sendReplyInner` → 发送路由器 → `PcWechatTextSender` → 系统输入 → PC 库确认 → `send.succeeded`。目前生产配置 `pcSend.mode="auto"` 已生效，自动聊天会按此路径走。
 - 未做：live 手机兜底（`pc-send.result=not_sent` + `fallback` 的真实事件）还只有单测；`switchChat` 未实现（当前打开的 PC 会话不是目标时会 not_sent → 手机兜底，功能上可用但 PC 覆盖率低）；多段文本、引用、显式表情还是走手机。
 - 环境改动备忘：`mimicd-watchdog` 计划任务 RunLevel 改为 Highest（因为微信是 High integrity，Medium 的 daemon 发 SendInput 会被 UIPI 拦）。如果以后改回 Limited，PC 发送会失效（不会错误发送，会走 unknown/兜底）。
+
+#### Round 4 verified — 手机兜底真机成功
+
+- 14:24 重启（run `r-20261216-142415-e6c5`）后调用 `/say {chat:"alice", text:"电脑端切换兜底测试"}`；此时 PC 桌面停在测试群甲，不是目标 alice。
+- 事件链：`pc-send.attempt {chat:alice}` → `pc-ui.not-sent`（当前打开的会话是「测试群甲（23）」，不是目标「alice」）→ `pc-send.result {status:"not_sent"}` → `pc-send.fallback {via:"phone"}` → 原有手机技能 `wechat.send_text ok` → `send.succeeded {chat:alice, via:"proactive", text:"电脑端切换兜底测试"}`（HTTP 200）。
+- 说明：**PC 发现不是目标会话时不会输入、不会 Enter，明确 not_sent 后手机安全兜底**；alice 私聊收到的是手机发的这一条（只发一次）。
+- 当前生产：`pcSend.mode="auto"`，单段纯文本 PC 优先；适合当前已打开的目标会话。多段文本/引用/显式表情/切换会话回退手机。v7.0 第一版可上线行为：**已实现并真机验证（文本）**。
