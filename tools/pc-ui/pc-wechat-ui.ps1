@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory=$true)]
-  [ValidateSet('info','focus','shot','click','rclick','type','key','clear','resize')]
+  [ValidateSet('info','focus','shot','click','rclick','scroll','type','key','clear','resize')]
   [string]$Action,
   [string]$Out = '',
   [int]$X = 0,
@@ -8,7 +8,8 @@ param(
   [string]$TextB64 = '',
   [string]$Key = '',
   [int]$TargetW = 1102,
-  [int]$TargetH = 801
+  [int]$TargetH = 801,
+  [int]$Notches = 3
 )
 
 # ASCII-only on purpose: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
@@ -34,7 +35,8 @@ public class PcUiWin {
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
   public static IntPtr FindWechatMain() {
@@ -136,13 +138,17 @@ try {
     exit 0
   }
   if ($Action -eq 'click') {
-    if ($X -lt 0 -or $Y -lt 0 -or $X -ge $w -or $Y -ge $ht) { throw 'CLICK_OUT_OF_WINDOW' }
-    [void][PcUiWin]::SetCursorPos($r.Left + $X, $r.Top + $Y)
+    # Allow clicks below the window rect: a right-click context menu may extend past the window bottom
+    # (e.g. the 「引用」 item). They still must be inside the desktop screen.
+    $sx = $r.Left + $X
+    $sy = $r.Top + $Y
+    if ($sx -lt 0 -or $sy -lt 0 -or $sx -ge [PcUiWin]::GetSystemMetrics(0) -or $sy -ge [PcUiWin]::GetSystemMetrics(1)) { throw 'CLICK_OUT_OF_SCREEN' }
+    [void][PcUiWin]::SetCursorPos($sx, $sy)
     Start-Sleep -Milliseconds 80
     [PcUiWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 60
     [PcUiWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-    Write-Output ("{`"ok`":true,`"screenX`":" + ($r.Left + $X) + ",`"screenY`":" + ($r.Top + $Y) + "}")
+    Write-Output ("{`"ok`":true,`"screenX`":" + $sx + ",`"screenY`":" + $sy + "}")
     exit 0
   }
   if ($Action -eq 'rclick') {
@@ -153,6 +159,22 @@ try {
     Start-Sleep -Milliseconds 60
     [PcUiWin]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
     Write-Output ("{`"ok`":true,`"screenX`":" + ($r.Left + $X) + ",`"screenY`":" + ($r.Top + $Y) + "}")
+    exit 0
+  }
+  if ($Action -eq 'scroll') {
+    # Positive wheel delta scrolls up (toward older messages). Move cursor into the message area first.
+    if ($X -lt 0 -or $Y -lt 0 -or $X -ge $w -or $Y -ge $ht) { throw 'CLICK_OUT_OF_WINDOW' }
+    [void][PcUiWin]::SetCursorPos($r.Left + $X, $r.Top + $Y)
+    Start-Sleep -Milliseconds 80
+    $n = [Math]::Max(-20, [Math]::Min(20, $Notches))
+    if ($n -eq 0) { $n = 1 }
+    $delta = if ($n -gt 0) { 120 } else { -120 }
+    for ($i = 0; $i -lt [Math]::Abs($n); $i++) {
+      [PcUiWin]::mouse_event(0x0800, 0, 0, $delta, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 130
+    }
+    Start-Sleep -Milliseconds 350
+    Write-Output (@{ ok = $true; notches = $n } | ConvertTo-Json -Compress)
     exit 0
   }
   if ($Action -eq 'type') {

@@ -138,6 +138,11 @@ export class WindowsWechatUi {
     return this.#call("rclick", ["-X", String(Math.round(x)), "-Y", String(Math.round(y))]);
   }
 
+  /** 在窗口截图坐标 (x,y) 向上滚动若干格（用于把靠近底部的气泡挪上来，右键菜单才不被截断）。 */
+  async scroll(x: number, y: number, notches = 3): Promise<WindowsUiActionResult> {
+    return this.#call("scroll", ["-X", String(Math.round(x)), "-Y", String(Math.round(y)), "-Notches", String(Math.round(notches))]);
+  }
+
   /** 粘贴一段 Unicode 文本到当前焦点输入框（会改写剪贴板）。 */
   async typeText(text: string): Promise<WindowsUiActionResult> {
     return this.#call("type", ["-TextB64", Buffer.from(text, "utf8").toString("base64")]);

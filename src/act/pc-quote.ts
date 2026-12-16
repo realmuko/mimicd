@@ -25,7 +25,7 @@ export function quoteBubbleRegion(width: number, height: number): Rect {
 function clean(text: string): string {
   return String(text ?? "")
     .replace(/\s+/g, "")
-    .replace(/[，。！？、：；,.!?:;*“”"'（）()【】\[\]<>《》=]/g, "")
+    .replace(/[^\p{L}\p{N}]/gu, "")
     .toLowerCase();
 }
 
@@ -59,8 +59,13 @@ export function pickQuoteBubble(lines: PcChatRow[], quoteText: string, width: nu
   return best;
 }
 
-/** 右键菜单里的「引用」项。 */
-export function pickQuoteMenuItem(lines: PcChatRow[]): PcChatRow | null {
+/**
+ * 右键菜单里的「引用」项。
+ * 当菜单在窗口底边被截断（窗口截图只到 801 高）时，OCR 可能看不到下面的「引用」；
+ * 如果 allowInfer=true 且能看到消息菜单的「复制/转发/多选」等项，按实测偏移（复制→引用 +333px）
+ * 推一个引用项出来，供上层点击（点击可落在窗口下方，但仍在桌面屏幕内）。
+ */
+export function pickQuoteMenuItem(lines: PcChatRow[], opts: { allowInfer?: boolean } = {}): PcChatRow | null {
   let best: PcChatRow | null = null;
   for (const row of lines) {
     const t = clean(row.text);
@@ -68,5 +73,12 @@ export function pickQuoteMenuItem(lines: PcChatRow[]): PcChatRow | null {
     // 菜单只可能有一个「引用」项；万一消息正文里也有同字样的行，取最靠下的（菜单在气泡下方弹出）。
     if (!best || row.y > best.y) best = row;
   }
-  return best;
+  if (best || !opts.allowInfer) return best;
+  const copy = lines.find((row) => clean(row.text) === "复制");
+  if (!copy) return null;
+  const menuText = lines.map((row) => clean(row.text)).join("|");
+  // 只对已确认是消息右键菜单的项推断，避免把别的菜单的下方当成「引用」。
+  if (!menuText.includes("转发") && !menuText.includes("多选") && !menuText.includes("删除")) return null;
+  const { y: _y, ...rest } = copy;
+  return { ...rest, text: "引用", y: copy.y + 333, w: Math.max(copy.w, 40) };
 }

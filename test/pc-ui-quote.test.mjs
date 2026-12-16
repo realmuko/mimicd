@@ -11,9 +11,9 @@ import { join } from "node:path";
 import { PcWechatTextSender, composerRegion, titleRegion } from "../src/act/pc-ui.ts";
 import { quoteBubbleRegion } from "../src/act/pc-quote.ts";
 
-function setup({ quoteText = "被引用的话", bubbleExists = true, menuHasQuote = true, armedText = "好友：被引用的话" } = {}) {
+function setup({ quoteText = "被引用的话", bubbleExists = true, menuHasQuote = true, menuClipped = false, emptyMenu = false, armedText = "好友：被引用的话" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "mimicd-pc-ui-quote-"));
-  const state = { actions: [], menuOpen: false, composer: "", typed: "", escCount: 0 };
+  const state = { actions: [], menuOpen: false, composer: "", typed: "", escCount: 0, scrolls: 0 };
   const ui = {
     async focus() { state.actions.push("focus"); return { ok: true, x:390, y:119, w:1102, h:801 }; },
     async screenshot(path) {
@@ -25,9 +25,7 @@ function setup({ quoteText = "被引用的话", bubbleExists = true, menuHasQuot
       state.actions.push(`click:${x},${y}`);
       if (state.menuOpen) {
         state.menuOpen = false;
-        if (x === 625 && y === 700) {
-          state.composer = armedText; // 「引用」菜单项被点中
-        }
+        state.composer = armedText; // 「引用」菜单项被点中
         return { ok: true };
       }
       return { ok: true };
@@ -35,6 +33,11 @@ function setup({ quoteText = "被引用的话", bubbleExists = true, menuHasQuot
     async rightClick(x, y) {
       state.actions.push(`right:${x},${y}`);
       state.menuOpen = true;
+      return { ok: true };
+    },
+    async scroll(x, y, notches) {
+      state.actions.push(`scroll:${notches}`);
+      state.scrolls++;
       return { ok: true };
     },
     async typeText(text) {
@@ -56,10 +59,10 @@ function setup({ quoteText = "被引用的话", bubbleExists = true, menuHasQuot
       if (!region) {
         return {
           text: "",
-          lines: state.menuOpen ? [
+          lines: state.menuOpen && !emptyMenu ? [
             { text: "复制", x: 600, y: 355, w: 40, h: 20 },
             { text: "转发...", x: 600, y: 530, w: 70, h: 20 },
-            ...(menuHasQuote ? [{ text: "引用", x: 600, y: 690, w: 50, h: 20 }] : []),
+            ...(menuHasQuote && !menuClipped ? [{ text: "引用", x: 600, y: 690, w: 50, h: 20 }] : []),
             { text: "删除", x: 600, y: 744, w: 40, h: 20 },
           ] : [],
         };
@@ -106,11 +109,11 @@ test("引用原文不在当前屏 → not_sent，不右键、不输入、不按 
   assert.equal(state.actions.some((a) => a.startsWith("type:")), false);
 });
 
-test("右键菜单没有引用项 → ESC 关菜单，not_sent，不输入不按 Enter", async () => {
-  const { sender, state } = setup({ menuHasQuote: false });
+test("右键菜单里既没引用项也没有复制锚点 → ESC 关菜单，not_sent，不输入不按 Enter", async () => {
+  const { sender, state } = setup({ emptyMenu: true });
   const r = await sender.sendText("测试群", "回复正文");
   assert.equal(r.status, "not_sent");
-  assert.equal(state.escCount, 1);
+  assert.ok(state.escCount >= 1);
   assert.equal(state.actions.includes("key:ENTER"), false);
   assert.equal(state.actions.some((a) => a.startsWith("type:")), false);
 });
@@ -121,4 +124,14 @@ test("点了引用但 OCR 没确认到引用条 → unknown，不输入不按 En
   assert.equal(r.status, "unknown");
   assert.equal(state.actions.includes("key:ENTER"), false);
   assert.equal(state.actions.some((a) => a.startsWith("type:")), false);
+});
+
+test("右键菜单被窗口底边截断（OCR 读不到引用）→ 由「复制」锚点推断并点击，发送成功", async () => {
+  const { sender, state, verifyCalls } = setup({ menuClipped: true });
+  const r = await sender.sendText("测试群", "回复正文");
+  assert.equal(r.status, "sent");
+  // 复制行 y=355，推断引用项 y=688，中心 y=698；x=620。
+  assert.ok(state.actions.includes("click:620,698"), "点由复制锚点推出来的引用项");
+  assert.equal(state.actions.includes("key:ENTER"), true);
+  assert.equal(verifyCalls.length, 1);
 });

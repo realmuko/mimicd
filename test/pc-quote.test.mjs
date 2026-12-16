@@ -47,3 +47,17 @@ test("pickQuoteMenuItem：菜单项精确找到「引用」，忽略消息正文
   assert.equal(item.y, 690);
   assert.equal(pickQuoteMenuItem([row("复制", 640, 355), row("删除", 640, 744)]), null);
 });
+
+test("pickQuoteMenuItem：OCR 把菜单图标读成 @ 时仍能认出「引用」", () => {
+  const item = pickQuoteMenuItem([row("复制", 646, 348, 35, 16), row("@ 引用", 617, 681, 64, 18), row("删除", 646, 732)]);
+  assert.equal(item.y, 681);
+});
+
+test("pickQuoteMenuItem：菜单被窗口底边截断时，只有 allowInfer 才按「复制」锚点推断引用项", () => {
+  const visible = [row("复制", 646, 348, 35, 16), row("放大阅读", 646, 388, 70, 18), row("多选", 646, 600, 34, 18), row("提醒", 646, 640, 35, 18)];
+  assert.equal(pickQuoteMenuItem(visible), null);
+  const inferred = pickQuoteMenuItem(visible, { allowInfer: true });
+  assert.equal(inferred.text, "引用");
+  assert.equal(inferred.y, 681);
+  assert.equal(inferred.x, 646);
+});

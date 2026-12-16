@@ -26,6 +26,8 @@ export interface PcUiActions {
   click(x: number, y: number): Promise<{ ok: boolean; error?: string }>;
   /** 右键菜单（引用回复需要）。没有该能力的假对象可以省略。 */
   rightClick?(x: number, y: number): Promise<{ ok: boolean; error?: string }>;
+  /** 在消息区域向上滚动若干格（引用目标/菜单被遮住时用）；没有能力时跳过滚动。 */
+  scroll?(x: number, y: number, notches?: number): Promise<{ ok: boolean; error?: string }>;
   typeText(text: string): Promise<{ ok: boolean; error?: string }>;
   key(key: "ENTER" | "ESC"): Promise<{ ok: boolean; error?: string }>;
   /** 清掉当前输入框的草稿（不发出去）。没有这个能力时，操作器只能报告草稿可能残留。 */
@@ -208,55 +210,87 @@ export class PcWechatTextSender implements PcTextSender {
     let armedQuote = false;
     if (this.#quoteText) {
       if (!this.#ui.rightClick) return notSent("PC 驱动没有右键能力，引用回复改走手机");
-      let bubble: { row: { x: number; y: number; w: number; h: number }; score: number } | null = null;
-      try {
-        const rr = await this.#ocr.recognize(shot.png, quoteBubbleRegion(shot.w, shot.h));
-        bubble = pickQuoteBubble(rr.lines ?? [], this.#quoteText, shot.w);
-      } catch (err) {
-        return notSent(`引用目标 OCR 失败：${String((err as Error)?.message ?? err).slice(0, 160)}`);
+      let qShot = shot;
+      let lastReason = "引用原文不在当前 PC 屏幕可见区域";
+      const scrollX = Math.round(shot.w * 0.55);
+      const scrollY = Math.round(shot.h * 0.4);
+      // 先回到底部（最近的消息）：待引用原文通常是最近的；上次失败/手动滚动可能让视图停在半空。
+      if (this.#ui.scroll) {
+        const toBottom = await this.#ui.scroll(scrollX, scrollY, -15);
+        this.#log("pc-ui.quote-scroll", { chat, direction: "down", notches: 15, ok: toBottom.ok, reason: "find-recent-quote" });
+        if (toBottom.ok) {
+          await this.#sleep(500);
+          const bottomShot = await capture("quote-bottom");
+          if ("error" in bottomShot) lastReason = `引用回到底部后截图失败：${bottomShot.error}`;
+          else qShot = bottomShot;
+        }
       }
-      if (!bubble) return notSent("引用原文不在当前 PC 屏幕可见区域");
-      const rx = Math.round(bubble.row.x + bubble.row.w / 2);
-      const ry = Math.round(bubble.row.y + bubble.row.h / 2);
-      const rc = await this.#ui.rightClick(rx, ry);
-      if (!rc.ok) return notSent(`右键消息失败：${rc.error ?? "unknown"}`);
-      await this.#sleep(350);
-      const menuShot = await capture("quote-menu");
-      if ("error" in menuShot) {
-        await this.#closeQuoteMenu();
-        return notSent(`右键菜单截图失败：${menuShot.error}`);
+      for (let attempt = 0; attempt < 4 && !armedQuote; attempt++) {
+        let bubble: { row: { x: number; y: number; w: number; h: number }; score: number } | null = null;
+        try {
+          const rr = await this.#ocr.recognize(qShot.png, quoteBubbleRegion(qShot.w, qShot.h));
+          bubble = pickQuoteBubble(rr.lines ?? [], this.#quoteText, qShot.w);
+        } catch (err) {
+          lastReason = `引用目标 OCR 失败：${String((err as Error)?.message ?? err).slice(0, 160)}`;
+          break;
+        }
+        if (!bubble) {
+          if (attempt >= 3 || !this.#ui.scroll) break;
+          const sc = await this.#ui.scroll(scrollX, scrollY, 3);
+          this.#log("pc-ui.quote-scroll", { chat, attempt, direction: "up", notches: 3, ok: sc.ok, reason: "target-not-visible" });
+          if (!sc.ok) break;
+          await this.#sleep(350);
+          const next = await capture(`quote-scroll-${attempt}`);
+          if ("error" in next) { lastReason = `引用滚动后截图失败：${next.error}`; break; }
+          qShot = next;
+          continue;
+        }
+        const rx = Math.round(bubble.row.x + bubble.row.w / 2);
+        const ry = Math.round(bubble.row.y + bubble.row.h / 2);
+        const rc = await this.#ui.rightClick(rx, ry);
+        if (!rc.ok) { lastReason = `右键消息失败：${rc.error ?? "unknown"}`; break; }
+        await this.#sleep(350);
+        const menuShot = await capture(`quote-menu-${attempt}`);
+        if ("error" in menuShot) {
+          await this.#closeQuoteMenu();
+          lastReason = `右键菜单截图失败：${menuShot.error}`;
+          break;
+        }
+        let menuLines: Array<{ text: string; x: number; y: number; w: number; h: number }> = [];
+        try {
+          menuLines = (await this.#ocr.recognize(menuShot.png)).lines ?? [];
+        } catch {
+          /* 下面按找不到菜单项处理 */
+        }
+        const item = pickQuoteMenuItem(menuLines, { allowInfer: true });
+        if (!item) {
+          await this.#closeQuoteMenu();
+          lastReason = "右键菜单里没找到「引用」项，也没有可推断的「复制」锚点";
+          break;
+        }
+        const mc = await this.#ui.click(Math.round(item.x + item.w / 2), Math.round(item.y + item.h / 2));
+        if (!mc.ok) {
+          await this.#closeQuoteMenu();
+          lastReason = `点击「引用」失败：${mc.error ?? "unknown"}`;
+          break;
+        }
+        await this.#sleep(500);
+        const armedShot = await capture("quote-armed");
+        if ("error" in armedShot) return unknown(`已点引用但截图失败，引用状态未确认：${armedShot.error}`);
+        let armedText = "";
+        try {
+          armedText = (await this.#ocr.recognize(armedShot.png, composerRegion(armedShot.w, armedShot.h))).text ?? "";
+        } catch (err) {
+          return unknown(`已点引用但输入框确认 OCR 失败：${String((err as Error)?.message ?? err).slice(0, 160)}`);
+        }
+        if (quoteTextScore(this.#quoteText, armedText) < 0.78) {
+          return unknown("已点引用但 OCR 没确认到引用条（已停止，未输入/未按 Enter）");
+        }
+        this.#log("pc-ui.quote-armed", { chat, quoteChars: this.#quoteText.length, attempt });
+        shot = armedShot;
+        armedQuote = true;
       }
-      let menuLines: Array<{ text: string; x: number; y: number; w: number; h: number }> = [];
-      try {
-        menuLines = (await this.#ocr.recognize(menuShot.png)).lines ?? [];
-      } catch {
-        /* 下面按找不到菜单项处理 */
-      }
-      const item = pickQuoteMenuItem(menuLines);
-      if (!item) {
-        await this.#closeQuoteMenu();
-        return notSent("右键菜单里没找到「引用」项");
-      }
-      const mc = await this.#ui.click(Math.round(item.x + item.w / 2), Math.round(item.y + item.h / 2));
-      if (!mc.ok) {
-        await this.#closeQuoteMenu();
-        return notSent(`点击「引用」失败：${mc.error ?? "unknown"}`);
-      }
-      await this.#sleep(500);
-      const armedShot = await capture("quote-armed");
-      if ("error" in armedShot) return unknown(`已点引用但截图失败，引用状态未确认：${armedShot.error}`);
-      let armedText = "";
-      try {
-        armedText = (await this.#ocr.recognize(armedShot.png, composerRegion(armedShot.w, armedShot.h))).text ?? "";
-      } catch (err) {
-        return unknown(`已点引用但输入框确认 OCR 失败：${String((err as Error)?.message ?? err).slice(0, 160)}`);
-      }
-      if (quoteTextScore(this.#quoteText, armedText) < 0.78) {
-        return unknown("已点引用但 OCR 没确认到引用条（已停止，未输入/未按 Enter）");
-      }
-      this.#log("pc-ui.quote-armed", { chat, quoteChars: this.#quoteText.length });
-      shot = armedShot;
-      armedQuote = true;
+      if (!armedQuote) return notSent(lastReason);
     }
 
     const pt = this.#inputPoint(shot.w, shot.h);
