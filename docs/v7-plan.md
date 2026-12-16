@@ -88,7 +88,8 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 
 - 发送路由器默认不接管现有 `sendReplyInner`；任何问题直接回退 `pcSend.mode = "phone"`（或删掉配置）。
 - v7 开工前基线：commit `ca271a9`（`wip/v6-worktree-20261216`，606 tests green）。
-- 笔记本上 v7 部署前先备份 `D:\mimicd`（见 `dsh-upgrade` 记录）。
+- 笔记本 v7 部署前快照：`D:\dsh-upgrade\mimicd-laptop-before-v7-20261216.zip`（1.6MB，2026-12-16 创建）。
+- 远端分支：`origin/feat/v7` 已推送（含基线快照 commit）。
 
 ## 2026-12-16 P0 进展
 
