@@ -72,6 +72,7 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 |---|---|---|
 | 发送路由（PC 优先 / 手机兜底） | `src/act/pc-send.ts` | **已完成，12 个单测**。纯逻辑：三态结果、unknown 先查库再决定、绝不误兜底 |
 | PC UI 操作器（前台守卫 → 截图/OCR → 点击/输入/Enter → 确认） | `src/act/pc-ui.ts` | **代码已完成、单测 14 个**：`PcWechatTextSender` 实现 `PcTextSender`；发前 OCR 群名（去人数后缀）比对、输入后 OCR 确认、Enter 后 `verifySent`；未接真实 OCR/DB 的端到端测试 |
+| 发送后 PC 库回查 | `src/pc/sent-verify.ts` | **代码已完成、单测 7 个**：baseline 记 cursor → 轮询 `readChat`，只认 `localId > baseline && from=me && 文本相等` 为 sent；查不到/读库异常只能是 unknown，不轻易判 not_sent |
 | Windows / 交互会话驱动（PowerShell/CUA） | `src/pc/windows-ui.ts` + `tools/pc-ui/pc-wechat-ui.ps1` | **驱动底层已完成并真机验证**：focus / shot / click / type(Unicode 粘贴) / key。OCR 标题与目标校验在操作器层做 |
 | 接入 daemon 的 `sendReplyInner` | `tools/daemon.ts`（待改） | 待做。`pcSend.mode` 三态（auto / pc / phone），默认 **phone** 直到真机灰度 |
 | 引用 / 表情 / 图片 / 链接 | 后续阶段 | 未做 |
@@ -110,3 +111,9 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - 单测全假 UI/假 OCR：`test/pc-ui.test.mjs` 14 个，覆盖 29 个 v7 定向测试全过；`tsc --noEmit` 通过。
 - 真机 OCR 已确认：标题区域 (x 380,y40,w300,h55) scale2 能准确读出「测试群甲（23）」；输入框区域能读出「PC 操 作 层」（会漏后面两个字符，所以 `composerLooksLike` 容忍 OCR 漏字，但不接受占位符）。
 - **还没接真实 Ocr/DB 的 `PcWechatTextSender` 真机发一条**；下一步：daemon 装配、`verifyByPcDb`、默认 `pcSend.mode=off/phone`。
+
+### P1 进展（Round 3）
+
+- `src/pc/sent-verify.ts`：`PcDbSentVerifier` + `outgoingAfter`；单测 `test/pc-sent-verify.test.mjs` 7 个通过。
+- 真机只读探测已确认：PC 本地库的 `readChat` 能读到我们 12:13 在 alice 发的两条 `from:'me'` 消息（localId 184/185），所以按 localId 水位回查可行；库也不受终端编码影响（终端显示乱码只是 stdout 的代码页问题）。
+- **还没**：把它接进 `PcWechatTextSender.verifySent` 与 daemon 的 `sendTextWithFallback`。
