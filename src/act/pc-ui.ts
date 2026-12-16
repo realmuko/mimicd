@@ -25,6 +25,8 @@ export interface PcUiActions {
   click(x: number, y: number): Promise<{ ok: boolean; error?: string }>;
   typeText(text: string): Promise<{ ok: boolean; error?: string }>;
   key(key: "ENTER" | "ESC"): Promise<{ ok: boolean; error?: string }>;
+  /** 清掉当前输入框的草稿（不发出去）。没有这个能力时，操作器只能报告草稿可能残留。 */
+  clearInput?(): Promise<{ ok: boolean; error?: string }>;
 }
 
 export interface PcOcrResultLike {
@@ -109,12 +111,14 @@ export function composerLooksLike(ocrText: string, expected: string): boolean {
   if (!got) return false;
   if (got === "长按鼠标语音输入") return false; // 占位符 = 还没输入进去
   if (want.includes(got) || got.includes(want)) return got.length >= Math.min(4, want.length);
-  // OCR 可能把中文识别残：要求去掉空白后，目标字符按顺序出现在 OCR 结果里达到 60% 以上。
+  // OCR 可能把中文识别残：要求去掉空白后，目标字符出现在 OCR 结果里达到 40% 以上。
+  // 实测真机把「电脑端已经接上了」读成「囟端已纟刭妾上了 0」，8 个目标字里对 4 个（50%）。
+  // 这里只用于 Enter 前的输入确认：读不准就清掉草稿、不发送，不会被用来宣称发送成功。
   const wantChars = [...want.replace(/[a-z0-9]/g, "")];
   if (wantChars.length === 0) return false;
   let hit = 0;
   for (const ch of wantChars) if (got.includes(ch)) hit++;
-  return hit / wantChars.length >= 0.6;
+  return hit / wantChars.length >= 0.4;
 }
 
 export class PcWechatTextSender implements PcTextSender {
@@ -199,7 +203,10 @@ export class PcWechatTextSender implements PcTextSender {
     await this.#sleep(450);
 
     const typedRes = await this.#ui.typeText(text);
-    if (!typedRes.ok) return unknown(`文字粘贴命令失败，输入框状态未确认：${typedRes.error ?? "unknown"}`);
+    if (!typedRes.ok) {
+      await this.#clearDraft();
+      return unknown(`文字粘贴命令失败，输入框状态未确认（已尝试清空草稿）：${typedRes.error ?? "unknown"}`);
+    }
     await this.#sleep(700);
 
     const typedShot = await capture("typed");
@@ -211,7 +218,10 @@ export class PcWechatTextSender implements PcTextSender {
       return unknown(`输入框确认 OCR 失败，未按 Enter：${String((err as Error)?.message ?? err).slice(0, 160)}`);
     }
     if (!composerLooksLike(composerText, text)) {
-      return unknown(`输入后 OCR 没确认到文字（已停止，未按 Enter）：OCR=「${composerText.replace(/\s+/g, " ").slice(0, 80)}」`);
+      const cleared = await this.#clearDraft();
+      return unknown(
+        `输入后 OCR 没确认到文字（已停止，未按 Enter；清草稿：${cleared ? "ok" : "没有 clear 能力或失败"}）：OCR=「${composerText.replace(/\s+/g, " ").slice(0, 80)}」`,
+      );
     }
     this.#log("pc-ui.typed", { chat, chars: text.length });
 
@@ -238,5 +248,17 @@ export class PcWechatTextSender implements PcTextSender {
     }
     // Enter 已经按过了；即使确认器说 not_sent 也交给上层查库，不在这里直接判 not_sent。
     return unknown(`已按 Enter，verifySent=${evidence}（交由上层查库再决定是否回退手机）`);
+  }
+
+  async #clearDraft(): Promise<boolean> {
+    if (!this.#ui.clearInput) return false;
+    try {
+      const r = await this.#ui.clearInput();
+      this.#log("pc-ui.clear-draft", { ok: r.ok, ...(r.error ? { error: r.error } : {}) });
+      return r.ok;
+    } catch (err) {
+      this.#log("pc-ui.clear-draft", { ok: false, error: String((err as Error)?.message ?? err).slice(0, 160) });
+      return false;
+    }
   }
 }

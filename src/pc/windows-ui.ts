@@ -138,6 +138,11 @@ export class WindowsWechatUi {
     return this.#call("type", ["-TextB64", Buffer.from(text, "utf8").toString("base64")]);
   }
 
+  /** 清空当前输入框草稿（Ctrl+A → Backspace），不会按发送键。 */
+  async clearInput(): Promise<WindowsUiActionResult> {
+    return this.#call("clear");
+  }
+
   /** 发送一个真实按键（当前只支持 ENTER/ESC/TAB/BACKSPACE/DOWN/UP）。 */
   async key(key: WindowsWechatKey): Promise<WindowsUiActionResult> {
     return this.#call("key", ["-Key", key]);

@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory=$true)]
-  [ValidateSet('info','focus','shot','click','type','key')]
+  [ValidateSet('info','focus','shot','click','type','key','clear')]
   [string]$Action,
   [string]$Out = '',
   [int]$X = 0,
@@ -128,8 +128,20 @@ try {
   }
   if ($Action -eq 'type') {
     $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($TextB64))
-    Set-Clipboard -Value $text
+    try { Set-Clipboard -Value $text } catch {
+      Write-Output (@{ ok = $false; error = ('SET_CLIPBOARD_FAILED: ' + $_.Exception.Message) } | ConvertTo-Json -Compress)
+      exit 0
+    }
     Start-Sleep -Milliseconds 200
+    $got = ''
+    try { $got = [string](Get-Clipboard -Raw -ErrorAction Stop) } catch {
+      Write-Output (@{ ok = $false; error = ('GET_CLIPBOARD_FAILED: ' + $_.Exception.Message) } | ConvertTo-Json -Compress)
+      exit 0
+    }
+    if ($got -cne $text) {
+      Write-Output (@{ ok = $false; error = ('CLIPBOARD_MISMATCH gotLen=' + $got.Length + ' wantLen=' + $text.Length) } | ConvertTo-Json -Compress)
+      exit 0
+    }
     [PcUiWin]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 40
     [PcUiWin]::keybd_event(0x56, 0, 0, [UIntPtr]::Zero)
@@ -138,7 +150,24 @@ try {
     Start-Sleep -Milliseconds 40
     [PcUiWin]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 200
-    Write-Output ("{`"ok`":true,`"chars`":" + $text.Length + "}")
+    Write-Output (@{ ok = $true; chars = $text.Length; clipboardOk = $true } | ConvertTo-Json -Compress)
+    exit 0
+  }
+  if ($Action -eq 'clear') {
+    # Ctrl+A then Backspace: clear a draft left in the composer (never sends anything).
+    [PcUiWin]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 40
+    [PcUiWin]::keybd_event(0x41, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 40
+    [PcUiWin]::keybd_event(0x41, 0, 2, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 40
+    [PcUiWin]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 120
+    [PcUiWin]::keybd_event(0x08, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 40
+    [PcUiWin]::keybd_event(0x08, 0, 2, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 200
+    Write-Output '{"ok":true,"clear":true}'
     exit 0
   }
   if ($Action -eq 'key') {

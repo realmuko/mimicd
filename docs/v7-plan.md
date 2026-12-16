@@ -136,3 +136,18 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
   - 该修复已通过 `tsc --noEmit`，待重新部署验证（见后续记录）。
 - 13:54 重启后的真实自动聊天：测试群甲一条模型回复被拆成 2 段 → 按设计走原手机路径（`reply-segments n:2`、`wechat.send_texts` 成功）；这条不算 PC 路径验证。
 - 13:57 有一条测试群乙 pending 挂起等待主模型，说明重启后 PC 读库/待办链路正常；该 pending 未完成前不动第二次重启，避免丢正在处理的回复。
+
+#### Round 4 continued — UIPI 根因与修复
+
+- 14:04 修复 inferMood 后重启，再 `/say` 测试群甲（文字「电脑端已经接上了」），`pc-send.attempt` 出现了，但失败在输入框 OCR（仍是占位符），**没有按 Enter**，返回 unknown。
+- 诊断：helper 的剪贴板读回与原文一致，说明 Set-Clipboard/OCR 都不是原因；检查进程完整性发现：
+  - 微信（Weixin.exe）是 **High integrity** `S-1-16-12288`；
+  - 守护任务 `mimicd-watchdog` 起先以 **Limited / Medium** 运行，node daemon 也是 `S-1-16-8192`；
+  - 之前手工测试的 `dsh-run`/SSH 是 High → 所以以前能发，重启后的 daemon 用 SendInput 被 UIPI 拦住。
+- 修复：把 `mimicd-watchdog` 计划任务 Principal 从 `Limited` 改为 **`Highest`**（`Set-ScheduledTask -Principal ... -RunLevel Highest`），重启 watchdog（pid 32868，High），再 ctl restart；14:11:15 新 daemon pid 29592，完整性也变成 High，与微信同级。
+- 第二次 `/say` 后 OCR 读到输入框「囟端已纟刭妾上了 0」——文字已经真的插入（UIPI 修复生效），但 `composerLooksLike` 旧阈值 60% 太严，误判后返回 unknown，**草稿留在输入框**。
+  - helper 新增 `clear` 动作（Ctrl+A→Backspace，绝不 Enter），`WindowsWechatUi.clearInput()`；操作器在输入确认失败/粘贴失败时会先清草稿，避免残留。
+  - `composerLooksLike` OCR 容错阈值调到 40%（8 个目标字对 4 个也过），仍拒绝占位符/完全无关文本。
+  - helper `type` 每步校验：Set-Clipboard 后读回原文再 Ctrl+V；Set/Get/读回失败会明确 `ok:false`。
+  - 14:13 用 helper 清掉残留草稿，截图 `D:\dsh-upgrade\pc-cleared.png` 确认输入框回到占位符。
+- 待办：重启加载新 `pc-ui.ts` 后再次 `/say` 验证 200 + `pc-send.result=sent`；然后再看是否需要补 live fallback 验证。

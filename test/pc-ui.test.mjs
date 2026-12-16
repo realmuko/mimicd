@@ -22,6 +22,7 @@ test("composerLooksLike：占位符不算输入；OCR 漏几个字仍可确认�
   assert.equal(composerLooksLike("长按鼠标语音输入", "PC 操作层测试"), false);
   assert.equal(composerLooksLike("PC 操 作 层", "PC 操作层测试"), true);
   assert.equal(composerLooksLike("P C 操作层测试", "PC 操作层测试"), true);
+  assert.equal(composerLooksLike("囟端已纟刭妾上了 0", "电脑端已经接上了"), true);
   assert.equal(composerLooksLike("完全无关", "PC 操作层测试"), false);
   assert.equal(composerLooksLike("", "PC 操作层测试"), false);
 });
