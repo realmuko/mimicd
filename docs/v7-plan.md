@@ -71,7 +71,7 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 | 层 | 文件 | 状态 |
 |---|---|---|
 | 发送路由（PC 优先 / 手机兜底） | `src/act/pc-send.ts` | **已完成，12 个单测**。纯逻辑：三态结果、unknown 先查库再决定、绝不误兜底 |
-| PC UI 操作器（前台守卫 → 截图/OCR → 点击/输入/Enter → 确认） | `src/act/pc-ui.ts`（待写） | 待做。需要把已验证的系统输入流程封装成可注入依赖 |
+| PC UI 操作器（前台守卫 → 截图/OCR → 点击/输入/Enter → 确认） | `src/act/pc-ui.ts` | **代码已完成、单测 14 个**：`PcWechatTextSender` 实现 `PcTextSender`；发前 OCR 群名（去人数后缀）比对、输入后 OCR 确认、Enter 后 `verifySent`；未接真实 OCR/DB 的端到端测试 |
 | Windows / 交互会话驱动（PowerShell/CUA） | `src/pc/windows-ui.ts` + `tools/pc-ui/pc-wechat-ui.ps1` | **驱动底层已完成并真机验证**：focus / shot / click / type(Unicode 粘贴) / key。OCR 标题与目标校验在操作器层做 |
 | 接入 daemon 的 `sendReplyInner` | `tools/daemon.ts`（待改） | 待做。`pcSend.mode` 三态（auto / pc / phone），默认 **phone** 直到真机灰度 |
 | 引用 / 表情 / 图片 / 链接 | 后续阶段 | 未做 |
@@ -97,4 +97,16 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - Windows 驱动 `src/pc/windows-ui.ts` 包 `tools/pc-ui/pc-wechat-ui.ps1`（PowerShell P/Invoke，只做动作）：
   - 真机（Node 子进程在笔记本交互会话里调用）验证：`focus` 成功；`shot` 得到与 CUA 相同的 1102×801 窗口坐标（DWM extended frame）；
   - 真机走完 `focus → click(520,650) → typeText("PC 操作层测试") → key("ENTER")`，测试群甲出现绿色气泡「PC 操作层测试」，只按一次 Enter（13:40 截图核对）。测试文本会写剪贴板，后续要补恢复。
-- **还没做**：PC UI 操作器（截图/OCR 校验会话标题、点击输入框后确认聚焦、发送后确认与查库）、daemon 接入、表情/图片/引用，都还没动；线上仍在 v6 行为。`WindowsWechatUi` 目前只是底层驱动，**不对外提供“发到哪个会话”**，别绕过上层直接发。
+- **还没做**：PC UI 操作器的真机整链路 + DB 确认、daemon 接入、表情/图片/引用，都还没动；线上仍在 v6 行为。`WindowsWechatUi` 目前只是底层驱动，**不对外提供“发到哪个会话”**，别绕过上层直接发。
+
+### P1 进展（Round 2）
+
+- `src/act/pc-ui.ts`：`PcWechatTextSender`（实现 `PcTextSender`），流程：
+  `focus → 截图 → OCR 右侧标题（去空白、去「(23)」人数后缀，必须严格等于目标）→ 点输入框（默认按 1102×801 下实测的 (520,650) 缩放）→ typeText → OCR 输入框（允许 OCR 漏字，但占位符不算）→ Enter → verifySent`。
+  - 标题不符且没传 `switchChat`：`not_sent`，不点击不输入。
+  - 传了 `switchChat` 切完还要重新截图+OCR 核对。
+  - Enter 之前任何不确定/输入确认失败：`unknown`（不回退手机直接重发），`pressEnter:false` 仅演练。
+  - **没有 verifySent 就返回 unknown**；不把「消息发出去了」猜成成功。
+- 单测全假 UI/假 OCR：`test/pc-ui.test.mjs` 14 个，覆盖 29 个 v7 定向测试全过；`tsc --noEmit` 通过。
+- 真机 OCR 已确认：标题区域 (x 380,y40,w300,h55) scale2 能准确读出「测试群甲（23）」；输入框区域能读出「PC 操 作 层」（会漏后面两个字符，所以 `composerLooksLike` 容忍 OCR 漏字，但不接受占位符）。
+- **还没接真实 Ocr/DB 的 `PcWechatTextSender` 真机发一条**；下一步：daemon 装配、`verifyByPcDb`、默认 `pcSend.mode=off/phone`。
