@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { PendingBridge, formatPendingPrompt, pickNewItems, resolveChatSession } from "../lib/bridge.js";
+import { PendingBridge, formatPendingPrompt, pickNewItems, resolveChatSession, sessionErrorStreak } from "../lib/bridge.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -350,4 +350,16 @@ test("启动日志写明轮询间隔、叫醒超时、看门狗", async () => {
   assert.match(logs[0], /11000ms/);
   assert.match(logs[0], /叫醒超时 (8|25)s/);
   assert.match(logs[0], /看门狗 60s/);
+});
+
+test("sessionErrorStreak：连续 INVALID_REQUEST/CONTEXT_WINDOW_EXCEEDED 才算会话坏了", () => {
+  const end = (reason) => JSON.stringify({ type: "turn/end", data: { reason } });
+  const bad = end({ kind: "error", error: { code: "INVALID_REQUEST" } });
+  const ctx = end({ kind: "error", error: { code: "CONTEXT_WINDOW_EXCEEDED" } });
+  const server = end({ kind: "error", error: { code: "SERVER" } });
+  const ok = end({ kind: "completed" });
+  assert.equal(sessionErrorStreak(`${ok}\n${bad}\n${bad}`), 2);
+  assert.equal(sessionErrorStreak(`${bad}\n${ctx}`), 2);
+  assert.equal(sessionErrorStreak(`${bad}\n${ok}`), 0);
+  assert.equal(sessionErrorStreak(`${bad}\n${server}`), 0, "临时 5xx 不应触发换会话");
 });

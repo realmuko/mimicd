@@ -44,6 +44,7 @@ const CONTROL_ACTIONS = new Set(["pause", "resume", "dry_run", "wet", "tick"]);
 const text = (t) => [{ type: "text", text: String(t) }];
 
 let scheduleRef = null;
+let sessionControllerRef = null;
 let bridge = null;
 let apiServer = null;
 let disposed = false;
@@ -170,6 +171,11 @@ function startBridge(reason = "") {
       autoImageTimeoutMs: cfg.bridge.autoImageTimeoutMs,
       autoReadLink: cfg.bridge.autoReadLink !== false,
       autoLinkTimeoutMs: cfg.bridge.autoLinkTimeoutMs,
+      createSession: async (request) => {
+        const sc = sessionControllerRef;
+        if (!sc || typeof sc.create !== "function") throw new Error("sessionController.create 不可用");
+        return await sc.create(request ?? {});
+      },
       log,
     });
     bridge.start();
@@ -833,6 +839,15 @@ export function apply(ctx) {
   });
 
   /* ---- schedule 注入：schedule 就绪后再起桥接 ---- */
+  ctx.inject(["sessionController"], (sctx) => {
+    try {
+      sessionControllerRef = sctx.sessionController || sctx.get?.("sessionController") || null;
+    } catch {
+      sessionControllerRef = null;
+    }
+    log(`sessionController 服务：${sessionControllerRef ? "可用（可自动换新会话）" : "不可用"}`);
+  });
+
   ctx.inject(["schedule"], (sctx) => {
     try {
       scheduleRef = sctx.schedule || sctx.get?.("schedule") || null;
@@ -868,6 +883,7 @@ function dispose() {
   disposed = true;
   stopBridge();
   scheduleRef = null;
+  sessionControllerRef = null;
   if (apiServer) {
     try {
       apiServer.close();

@@ -1,7 +1,8 @@
-import { appendFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatHits, readDshDeepseekToken, webSearch } from "./search.js";
+import { saveConfig } from "./config.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import zlib from "node:zlib";
@@ -449,6 +450,63 @@ function decodeFrames(buf) {
   return Buffer.concat(out).toString("utf8");
 }
 
+/** 读会话日志尾部（避免每次解压 18MB 整个文件），返回 turn/end 结果。 */
+function readSessionTailText(id, tailBytes = 262144) {
+  const file = findSessionLog(id);
+  if (!file) return "";
+  try {
+    const st = statSync(file);
+    const start = Math.max(0, st.size - tailBytes);
+    const len = st.size - start;
+    const fd = openSync(file, "r");
+    const buf = Buffer.alloc(len);
+    try { readSync(fd, buf, 0, len, start); } finally { closeSync(fd); }
+    return decodeFrames(buf);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 连续多少个 turn 是被模型请求以「会话/请求本身无效」拒绝的（INVALID_REQUEST / CONTEXT_WINDOW_EXCEEDED）。
+ * 这类错误换个干净会话就能恢复；暂时的网络 5xx/限流不算，避免误换掉正常会话。
+ */
+export function sessionErrorStreak(text, maxScan = 6) {
+  const outcomes = [];
+  const lines = String(text || "").split("\n").filter(Boolean);
+  for (let i = lines.length - 1; i >= 0 && outcomes.length < maxScan; i--) {
+    if (!lines[i].includes('"turn/end"')) continue;
+    try {
+      const e = JSON.parse(lines[i]);
+      if (e.type !== "turn/end") continue;
+      const r = e.data?.reason;
+      if (r?.kind === "error") {
+        const code = r.error?.code || r.error?.failure?.code || "";
+        outcomes.push(code === "INVALID_REQUEST" || code === "CONTEXT_WINDOW_EXCEEDED");
+      } else {
+        outcomes.push(false);
+      }
+    } catch {}
+  }
+  let n = 0;
+  for (const bad of outcomes) { if (!bad) break; n++; }
+  return n;
+}
+
+/** 从会话日志第一行取 cwd / agentPreset，新建会话时沿用。 */
+function sessionHeader(file) {
+  try {
+    const fd = openSync(file, "r");
+    const buf = Buffer.alloc(Math.min(8192, statSync(file).size));
+    try { readSync(fd, buf, 0, buf.length, 0); } finally { closeSync(fd); }
+    const first = decodeFrames(buf).split("\n")[0];
+    const j = JSON.parse(first);
+    return { cwd: typeof j.cwd === "string" ? j.cwd : "", agentPreset: typeof j.agentPreset === "string" ? j.agentPreset : "" };
+  } catch {
+    return { cwd: "", agentPreset: "" };
+  }
+}
+
 export class PendingBridge {
   #engine;
   #sessionId;
@@ -459,6 +517,8 @@ export class PendingBridge {
   #rotateAboveMB = 2.5;
   #wakeTimeoutMs;
   #stallMs;
+  #createSession;
+  #lastBrokenCheckAt = 0;
   #log;
   #onEvent;
 
@@ -503,6 +563,7 @@ export class PendingBridge {
     autoImageTimeoutMs = 45000,
     autoReadLink = true,
     autoLinkTimeoutMs = 60000,
+    createSession = null,
     log,
     onEvent,
   } = {}) {
@@ -525,6 +586,7 @@ export class PendingBridge {
     this.#autoImageTimeoutMs = Math.max(5000, Math.min(90000, Number(autoImageTimeoutMs) || 45000));
     this.#autoReadLink = autoReadLink !== false && process.env.MIMICD_AUTO_LINK !== "off";
     this.#autoLinkTimeoutMs = Math.max(5000, Math.min(120000, Number(autoLinkTimeoutMs) || 60000));
+    this.#createSession = typeof createSession === "function" ? createSession : null;
     this.#log = typeof log === "function" ? log : () => {};
     this.#onEvent = typeof onEvent === "function" ? onEvent : () => {};
   }
@@ -767,6 +829,65 @@ export class PendingBridge {
     }
   }
 
+  #sessionIsBroken(id) {
+    if (!this.#createSession || !id) return false;
+    const text = readSessionTailText(id);
+    return Boolean(text) && sessionErrorStreak(text, 6) >= 2;
+  }
+
+  /** 模型请求连续被拒（INVALID_REQUEST / CONTEXT_WINDOW_EXCEEDED）→ 用 DSH 正式接口新建会话并切过去。 */
+  async #rotateBrokenSession(oldId, items = []) {
+    if (!this.#createSession || !oldId) return false;
+    const oldFile = findSessionLog(oldId);
+    const header = oldFile ? sessionHeader(oldFile) : { cwd: "", agentPreset: "" };
+    let res;
+    try {
+      res = await this.#createSession({
+        ...(header.cwd ? { cwd: header.cwd } : {}),
+        ...(header.agentPreset ? { agentPreset: header.agentPreset } : {}),
+      });
+    } catch (err) {
+      this.#log(`自动换会话失败：不能新建会话（${String(err?.message || err)}）`);
+      return false;
+    }
+    const newId = typeof res === "string" ? res : res?.sessionId;
+    if (!newId || newId === oldId) {
+      this.#log(`自动换会话失败：DSH 没返回新会话 id`);
+      return false;
+    }
+    const affected = [];
+    for (const [chat, id] of Object.entries(this.#chatSessions)) {
+      if (id === oldId) { this.#chatSessions[chat] = newId; affected.push(chat); }
+    }
+    const wasDefault = this.#sessionId === oldId;
+    if (wasDefault) this.#sessionId = newId;
+    try { saveConfig({ bridge: { sessionId: this.#sessionId, chatSessions: this.#chatSessions } }); } catch (err) {
+      this.#log(`自动换会话：保存配置失败（内存里仍已切换）：${String(err?.message || err)}`);
+    }
+    try { writeFileSync(path.join(PLUGIN_ROOT, "session-overrides.json"), JSON.stringify(this.#chatSessions, null, 2), "utf8"); } catch {}
+    // 现在还有效的待办允许立刻用新会话再唤醒一次，不必等它过期。
+    for (const item of items) {
+      if (item?.id && affected.includes(item.chat)) { this.#seen.delete(item.id); this.#attempts.delete(item.id); }
+    }
+    this.#log(`会话自动换新：${oldId.slice(0, 16)} → ${newId.slice(0, 16)}（连续模型请求被拒${affected.length ? `；换给：${affected.join("、")}` : "；默认会话"}）`);
+    this.#onEvent("note", { stage: "session-auto-rotate", from: oldId, to: newId, chats: affected, wasDefault, reason: "model-request-rejected" });
+    return true;
+  }
+
+  async #ensureHealthySessions(items = []) {
+    if (!this.#createSession) return 0;
+    const now = Date.now();
+    if (now - this.#lastBrokenCheckAt < 15000) return 0;
+    this.#lastBrokenCheckAt = now;
+    const ids = new Set([this.#sessionId, ...Object.values(this.#chatSessions)].filter(Boolean));
+    let changed = 0;
+    for (const id of ids) {
+      if (!this.#sessionIsBroken(id)) continue;
+      if (await this.#rotateBrokenSession(id, items)) changed++;
+    }
+    return changed;
+  }
+
   async pollOnce() {
     // 轮换暂时停用：克隆出来的会话 DSH 不认（2026-12-09 实测两例都不唤醒）
     // void this.#maybeRotate().catch(() => {});
@@ -783,6 +904,7 @@ export class PendingBridge {
       const items = Array.isArray(body?.items) ? body.items : [];
       this.#lastPollAt = Date.now();
       this.#lastError = "";
+      try { await this.#ensureHealthySessions(items); } catch (err) { this.#log(`会话健康检查失败：${String(err?.message || err)}`); }
 
       // 积压门：DSH 挂掉期间攒下的待办，恢复后不要一次全补发（2026-12-03 用户：一下子发好多）。
       const STALE_MS = 3 * 60_000;
