@@ -276,4 +276,10 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - `readImage` 在 PC 缓存 jpg 未命中后、进手机前增加 `readImageFromPcScreen`：focus 并核对/切换目标会话 → 聊天区向下滚回底部 → 读取 PC 主窗截图 → `findImageBubbles` 在 PC 聊天区域（x≈33% 起、y≈9%–78%）找左侧图片气泡（`minSize:60`）→ 取 `which` 指定的那张（最多再向上滚 12 格、共 3 轮）→ crop 存 PNG → `vision.describeFile` → 返回 `{ok:true, kind:"pc-screen-image"}`。任何失败只记 `read-image-pc-screen[-miss]` 并继续原手机读图路径。
 - 第一次真机失败原因：Windows OCR 把群人数 `(101)` 认成 `0 01）`，`normalizeChatTitle` 没剥掉 → "PC 会话标题核对失败"。已修 `normalizeChatTitle`：允许剥掉「空白 + 数字/O/l/I + 右括号」这种明确像人数后缀的 OCR 噪声（避免误伤普通群名里的数字），并加单测；这个修复也提升 PC 文字/引用/表情的标题核对稳健性。
 - 第二次真机（daemon `r-20261217-163808-9fff`）：`POST /observe/image {chat: 某测试群, which:1}` 返回 `ok=True kind=pc-screen-image chars=68`，`read-image-pc-screen {ok:true, chars:68, rect:{x:464,y:282,w:200,h:200}}`；没有出现 `read-image-tap`/手机路径日志。之前同一请求缓存 MISS 时曾等约 50 秒走手机读图，现在 PC 快路径约 1–2 秒返回。
+
+### 自动收藏 / 保存表情：PC 客户端限制（16:44 真机查证）
+
+- PC 端右键一条**收到的收藏表情**（截图里的图片气泡 166×166，右键中心点）时，右键菜单只有：转发… / 多选 / 提醒 / 引用 / 删除。菜单顶部完整可见，没有「添加到表情」或类似收藏入口。
+- 对比手机路径：`wechat.save_sticker` 和 `collect_sticker` 都是长按气泡 → 点气泡菜单的 item.add（添加到表情）→ 校验收藏数量增加；PC 微信面板只有「收藏 tab / 发送收藏」，没有从聊天收到的表情添加回收藏的 UI。
+- 结论：自动收藏/保存表情不能在 PC 上用同一套 UI 迁移；`collectPass` 和 `wechat.save_sticker` 暂时保留手机路径。如果要继续，只能另找方案（例如本地另存到自有表情库但不进入微信收藏；当前 PC 发送只支持微信收藏，所以暂不这么做）。
 - 测试：`test/article-fetch.test.mjs`（HTML 抽取/HTTP 错误/截断）+ `test/pc-read.test.mjs` 新增链接 URL 解析，均通过。
