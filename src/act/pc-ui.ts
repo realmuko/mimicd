@@ -66,7 +66,11 @@ export interface PcUiTextSenderOptions {
 }
 
 export function normalizeChatTitle(raw: string): string {
-  return String(raw ?? "")
+  const clean = String(raw ?? "").replace(/\u200b/g, "");
+  // Windows OCR 有时把群人数 “(101)” 认成 “ 0 01）”（左括号变数字/丢失）。
+  // 只在「空白 + 一串数字/O/l/I + 右括号」这种明确像人数后缀时才剥掉，避免误伤正常群名里的数字。
+  const ocrCount = /\s+[0-9OolIi|]{1,8}(?:\s*[0-9OolIi|]{1,8}){0,3}\s*[)）]\s*$/.exec(clean);
+  return (ocrCount ? clean.slice(0, ocrCount.index) : clean)
     .replace(/\u200b/g, "")
     .replace(/\s+/g, "")
     .replace(/[（(]\d+[）)]$/, "")

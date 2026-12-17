@@ -18,6 +18,11 @@ test("normalizeChatTitle：去空白、去群人数后缀、大小写归一", ()
   assert.notEqual(normalizeChatTitle("测试群甲（23）"), normalizeChatTitle("测试群乙（9）"));
 });
 
+test("normalizeChatTitle：Windows OCR 把群人数 (101) 认成「 0 01）」也能还原", () => {
+  assert.equal(normalizeChatTitle("测试群甲 0 01）"), "测试群甲");
+  assert.equal(normalizeChatTitle("测试群甲 001)"), "测试群甲");
+});
+
 test("composerLooksLike：占位符不算输入；OCR 漏几个字仍可确认是同一句", () => {
   assert.equal(composerLooksLike("长按鼠标语音输入", "PC 操作层测试"), false);
   assert.equal(composerLooksLike("PC 操 作 层", "PC 操作层测试"), true);

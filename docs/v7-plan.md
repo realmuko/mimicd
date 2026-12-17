@@ -270,4 +270,10 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - `readLinkInner` 在进手机会话前先试 PC：按 `which` 从会话最近 120 条里找带 URL 的链接消息 → fetchArticleText → 成功直接返回 `{ok:true, via:"pc-article"}`，并落 `read-link-pc {ok:true, chars}` 事件。PC 查不到链接/抓取失败时记录 `read-link-pc`，继续原来的手机 `read_summary`/`read_article` 路径，不丢原有能力。
 - 真机测试（16:25，某测试群）：PC 库里读到 2 条带 URL 的链接消息，抓最新一条返回 `{ok:true, title:"…", chars:2397}`（输出中文显示是终端编码问题，数据正文正常）；手机路径尚未被调用。
 - 部署 / 重启 daemon 后通过 HTTP `POST /observe/link` 真机验证：`ok=True via=pc-article chars=2397`，返回《…》+ 正文；新 run `r-20261217-162739-d508`。
+
+### v7.0 第五阶段 — PC 缓存缺失时的读图（16:38 真机）
+
+- `readImage` 在 PC 缓存 jpg 未命中后、进手机前增加 `readImageFromPcScreen`：focus 并核对/切换目标会话 → 聊天区向下滚回底部 → 读取 PC 主窗截图 → `findImageBubbles` 在 PC 聊天区域（x≈33% 起、y≈9%–78%）找左侧图片气泡（`minSize:60`）→ 取 `which` 指定的那张（最多再向上滚 12 格、共 3 轮）→ crop 存 PNG → `vision.describeFile` → 返回 `{ok:true, kind:"pc-screen-image"}`。任何失败只记 `read-image-pc-screen[-miss]` 并继续原手机读图路径。
+- 第一次真机失败原因：Windows OCR 把群人数 `(101)` 认成 `0 01）`，`normalizeChatTitle` 没剥掉 → "PC 会话标题核对失败"。已修 `normalizeChatTitle`：允许剥掉「空白 + 数字/O/l/I + 右括号」这种明确像人数后缀的 OCR 噪声（避免误伤普通群名里的数字），并加单测；这个修复也提升 PC 文字/引用/表情的标题核对稳健性。
+- 第二次真机（daemon `r-20261217-163808-9fff`）：`POST /observe/image {chat: 某测试群, which:1}` 返回 `ok=True kind=pc-screen-image chars=68`，`read-image-pc-screen {ok:true, chars:68, rect:{x:464,y:282,w:200,h:200}}`；没有出现 `read-image-tap`/手机路径日志。之前同一请求缓存 MISS 时曾等约 50 秒走手机读图，现在 PC 快路径约 1–2 秒返回。
 - 测试：`test/article-fetch.test.mjs`（HTML 抽取/HTTP 错误/截断）+ `test/pc-read.test.mjs` 新增链接 URL 解析，均通过。

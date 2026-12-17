@@ -7,7 +7,7 @@
  * 脑子默认 scripted（确定、不用 API key）；要真聊天就配 brain.http。
  */
 
-import { readFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, mkdirSync, existsSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 
@@ -28,7 +28,7 @@ import { inferMood } from "../src/stickers/mood.ts";
 import { describeSegments, splitReplySegments } from "../src/text/split.ts";
 import { detectPage, decodeFrame, rectOf, type PageGraph } from "../src/perception/page.ts";
 import { findImageBubbles } from "../src/perception/bubbles.ts";
-import { contentBounds, crop, resizeBitmap } from "../src/image/image.ts";
+import { contentBounds, crop, resizeBitmap, decode as decodeBitmap, encode as encodeBitmap } from "../src/image/image.ts";
 import { findLocalImage } from "../src/pc/image.ts";
 import { fetchArticleText } from "../src/pc/article-fetch.ts";
 import { VisionDescriber } from "../src/brain/vision.ts";
@@ -46,7 +46,7 @@ import type { PcConfig, PcSource } from "../src/pc/types.ts";
 import { createPcSource } from "../src/pc/source.ts";
 import { WindowsWechatUi } from "../src/pc/windows-ui.ts";
 import { PcDbSentVerifier, type PcSendBaseline } from "../src/pc/sent-verify.ts";
-import { PcWechatTextSender } from "../src/act/pc-ui.ts";
+import { PcWechatTextSender, readChatTitle, normalizeChatTitle } from "../src/act/pc-ui.ts";
 import { PcStickerSender } from "../src/act/pc-sticker.ts";
 import { sendTextWithFallback, type PcSendAttempt, type PcTextSender } from "../src/act/pc-send.ts";
 import { createOcrChatSwitcher } from "../src/act/pc-switcher.ts";
@@ -1173,6 +1173,69 @@ async function readLinkInner(chat: string, which?: number): Promise<{ ok: boolea
  * 但主模型就只知道「他发了张图」，接话只能瞎猜。每张都描述又太贵 —— 所以做成工具：
  * 只在主模型觉得「得看看这张图」的时候调一次。
  */
+/**
+ * PC 缓存里没有缩略图时的兜底：看 PC 微信当前窗口里对方发的图片气泡截图，交给视觉模型。
+ * 只在 PC 发送 UI 可用时启用；任何失败都返回 ok:false，让上层继续原手机读图路径。
+ */
+async function readImageFromPcScreen(
+  chat: string,
+  which?: number,
+): Promise<{ ok: boolean; text?: string; kind?: string; reason?: string }> {
+  const rig = pcSendRig;
+  if (!rig) return { ok: false, reason: "PC 发送 UI 未启用" };
+  const shotPath = join(dataDir, "tmp", `pc-image-screen-${Date.now()}.png`);
+  try {
+    const f = await rig.winUi.focus();
+    if (!f.ok) return { ok: false, reason: `PC 聚焦失败：${f.error ?? "unknown"}` };
+    let shot = await rig.winUi.screenshot(shotPath);
+    if (!shot.ok || !shot.path || !shot.w || !shot.h) return { ok: false, reason: `PC 截图失败：${shot.error ?? "unknown"}` };
+    let png = readFileSync(shot.path);
+    let title = await readChatTitle(rig.titleOcr, png, shot.w, shot.h);
+    if (!title.ok || normalizeChatTitle(title.title) !== normalizeChatTitle(chat)) {
+      const sw = await rig.switchChat(chat);
+      if (!sw.ok) return { ok: false, reason: `PC 切会话失败：${sw.reason ?? "unknown"}` };
+      await new Promise((r) => setTimeout(r, 500));
+      shot = await rig.winUi.screenshot(shotPath);
+      if (!shot.ok || !shot.path || !shot.w || !shot.h) return { ok: false, reason: `PC 切会话后截图失败：${shot.error ?? "unknown"}` };
+      png = readFileSync(shot.path);
+      title = await readChatTitle(rig.titleOcr, png, shot.w, shot.h);
+      if (!title.ok || normalizeChatTitle(title.title) !== normalizeChatTitle(chat)) return { ok: false, reason: "PC 会话标题核对失败" };
+    }
+    const w = shot.w, h = shot.h;
+    // 先把聊天区滚回底部（最新那张图一般在下边）。
+    try { await rig.winUi.scroll(Math.round(w * 0.55), Math.round(h * 0.4), -15); } catch {}
+    await new Promise((r) => setTimeout(r, 350));
+    const area = { x: Math.round(w * 0.33), y: Math.round(h * 0.09), w: Math.round(w * 0.67), h: Math.round(h * 0.69) };
+    const want = Math.max(1, Math.round(Number(which) || 1));
+    let chosen: { rect: { x: number; y: number; w: number; h: number } } | null = null;
+    let bmp: ReturnType<typeof decodeBitmap> | null = null;
+    for (let tries = 0; tries < 3 && !chosen; tries++) {
+      const again = await rig.winUi.screenshot(shotPath);
+      if (!again.ok || !again.path) return { ok: false, reason: `PC 页面截图失败：${again.error ?? "unknown"}` };
+      bmp = decodeBitmap(readFileSync(again.path));
+      const bubbles = findImageBubbles(bmp, area, { minSize: 60 }).filter((b) => b.side === "left");
+      if (bubbles.length >= want) { chosen = bubbles[bubbles.length - want]!; break; }
+      if (tries < 2) {
+        const sc = await rig.winUi.scroll(Math.round(w * 0.55), Math.round(h * 0.4), 12);
+        if (!sc.ok) break;
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+    if (!chosen || !bmp) return { ok: false, reason: "PC 屏幕当前视区没有找到对方的图片气泡" };
+    const piece = crop(bmp, chosen.rect);
+    const pieceFile = join(dataDir, "tmp", `pc-image-screen-piece-${Date.now()}.png`);
+    writeFileSync(pieceFile, encodeBitmap(piece));
+    const r = await vision.describeFile(pieceFile);
+    eventLog.append("note", { stage: "read-image-pc-screen", chat, ok: r.ok, chars: r.text?.length ?? 0, rect: chosen.rect }, { src: "handoff" });
+    if (r.ok) return { ok: true, text: r.text, kind: "pc-screen-image" };
+    return { ok: false, reason: r.text || "视觉模型没有返回描述" };
+  } catch (err) {
+    const reason = String((err as Error)?.message ?? err).slice(0, 160);
+    eventLog.append("note", { stage: "read-image-pc-screen", chat, ok: false, reason }, { src: "handoff" });
+    return { ok: false, reason };
+  }
+}
+
 async function readImage(
   chat: string,
   which?: number,
@@ -1219,6 +1282,12 @@ async function readImage(
         eventLog.append("note", { stage: "read-image-pc", chat, error: (err as Error).message }, { src: "handoff" });
       }
     }
+  }
+  // 第二步 PC 快路径：缓存里没缩略图，就直接看 PC 窗口里对方发的图片气泡（截图裁块 → 本地视觉）。
+  if (pcSendRig) {
+    const viaScreen = await readImageFromPcScreen(chat, which);
+    if (viaScreen.ok) return viaScreen;
+    eventLog.append("note", { stage: "read-image-pc-screen-miss", chat, reason: viaScreen.reason ?? "unknown" }, { src: "handoff" });
   }
   if (!(await enterChat(chat))) return { ok: false, reason: `进不到会话「${chat}」` };
   // 先滚到最底：最新那张图通常在最下面。不滚的话，进会话看到的是上次停留的位置，
