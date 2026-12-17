@@ -64,6 +64,8 @@ export interface PcMessage {
   at: number;
   /** 类型中文名：文本 / 图片 / 表情 / 链接 / 引用回复 …（给主模型看的那层标签） */
   type?: string;
+  /** 应用消息里解析出的外链 URL（例如公众号文章）；没有就不带。 */
+  linkUrl?: string;
 }
 
 export interface PcReadResult {

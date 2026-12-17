@@ -510,6 +510,8 @@ export interface ParsedMessage {
   type: string;
   /** false = 系统提示/撤回这类不该喂给模型的消息 */
   keep: boolean;
+  /** 应用消息（如公众号文章）里带的 URL */
+  linkUrl?: string;
 }
 
 /**
@@ -533,7 +535,16 @@ export function parseMessageContent(
     const xml = opts.group ? content.replace(GROUP_PREFIX, "") : content;
     return { text: textFromXml(localType, xml), type, keep: true };
   }
-  if (low === 49 || low === 42 || low === 48) {
+  if (low === 49) {
+    const url = pickTag(content, "url");
+    return {
+      text: textFromXml(localType, content),
+      type,
+      keep: true,
+      ...(/^https?:\/\//i.test(url) ? { linkUrl: url } : {}),
+    };
+  }
+  if (low === 42 || low === 48) {
     return { text: textFromXml(localType, content), type, keep: true };
   }
   return { text: placeholderFor(localType), type, keep: true };
@@ -755,6 +766,7 @@ function readRows(
       from,
       at: typeof r.create_time === "number" ? r.create_time * 1000 : 0,
       type: parsed.type,
+      ...(parsed.linkUrl ? { linkUrl: parsed.linkUrl } : {}),
     };
     if (group && from === "other") {
       msg.sender = senderWxid ? nameOf(ctx, senderWxid) : "未知";

@@ -304,3 +304,12 @@ test("pc/read：引用被引的是表情/图片时，标出「图片/表情」�
   const parsed = parseMessageContent(244813135921, quoted, { group: true });
   assert.equal(parsed.text, "[引用 阿May：表情] 哈哈哈");
 });
+
+test("pc/read：链接应用消息顺带解析出 URL（xml 实体已解码）", () => {
+  const xml = `<msg><appmsg><title>测试文章</title><type>5</type><url>https://mp.weixin.qq.com/s?__biz=abc&amp;mid=1</url></appmsg></msg>`;
+  const parsed = parseMessageContent(5 * 0x100000000 + 49, xml);
+  assert.equal(parsed.text, "[文章] 测试文章");
+  assert.equal(parsed.linkUrl, "https://mp.weixin.qq.com/s?__biz=abc&mid=1");
+  const plain = parseMessageContent(1, "没有 URL");
+  assert.equal(plain.linkUrl, undefined);
+});

@@ -30,6 +30,7 @@ import { detectPage, decodeFrame, rectOf, type PageGraph } from "../src/percepti
 import { findImageBubbles } from "../src/perception/bubbles.ts";
 import { contentBounds, crop, resizeBitmap } from "../src/image/image.ts";
 import { findLocalImage } from "../src/pc/image.ts";
+import { fetchArticleText } from "../src/pc/article-fetch.ts";
 import { VisionDescriber } from "../src/brain/vision.ts";
 import { cleanName, isNameLine } from "../src/monitor/scan.ts";
 import { enterChat as navigateEnterChat, scrollToBottom } from "../src/daemon/navigate.ts";
@@ -1121,6 +1122,29 @@ async function backToChat(maxSteps = 3): Promise<boolean> {
 }
 
 async function readLinkInner(chat: string, which?: number): Promise<{ ok: boolean; text?: string; reason?: string; via?: string }> {
+  // PC 快路径：消息库的链接应用消息里带 URL，直接抓文章正文，不用切手机界面。
+  if (pc) {
+    try {
+      const chats = await pc.listChats(80);
+      const summary = chats.find((c) => sameChatName(c.name, chat) || c.id === chat);
+      if (summary) {
+        const read = await pc.readChat(summary, 120);
+        const links = read.messages.filter((m) => /^https?:\/\//i.test(m.linkUrl ?? ""));
+        const want = Math.max(1, Math.round(Number(which) || 1));
+        const m = links[links.length - want];
+        if (m?.linkUrl) {
+          const got = await fetchArticleText(m.linkUrl);
+          if (got.ok && got.text) {
+            eventLog.append("note", { stage: "read-link-pc", chat, localId: m.localId, ok: true, chars: got.text.length }, { src: "handoff" });
+            return { ok: true, text: got.text.slice(0, 6000), via: "pc-article" };
+          }
+          eventLog.append("note", { stage: "read-link-pc", chat, localId: m.localId, ok: false, reason: got.reason ?? "正文为空" }, { src: "handoff" });
+        }
+      }
+    } catch (err) {
+      eventLog.append("note", { stage: "read-link-pc", chat, error: String((err as Error)?.message ?? err).slice(0, 160) }, { src: "handoff" });
+    }
+  }
   if (!(await enterChat(chat))) return { ok: false, reason: `进不到会话「${chat}」` };
   const params = which ? { which } : {};
 

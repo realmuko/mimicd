@@ -262,3 +262,11 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - 19:28 加了收藏面板翻页（每屏 25 格，最多扫 6 屏）：找不到情绪就用滚轮在面板内向下滚 3 格（`ui.scroll(...,-3)`，helper 的 `scroll` 现在也允许 popup 抢走前台），每次滚动后截图重新走同一套 5×5 网格匹配；截图和上一屏完全相同（到底了）就提前停。真机用首屏没有的情绪「委屈」测：screen 0/1 `chosen:null`，screen 2 `chosen:a788bd…` score 0.985 → `pc-db-verify.sticker-sent {localId:22709, attempt:1}` → `pc-sticker.sent`。点完格子面板自动关闭。
 - 19:31 **daemon 层整合实测**（`/say`，测试私聊，`text + stickerMood=无语`）：`pc-send.attempt` → 切会话 → `pc-ui.typed` → `pc-db-verify.sent {localId:190}` → `pc-ui.sent` → `pc-sticker.scan/pick` → `pc-db-verify.sticker-sent {localId:191}` → `pc-sticker.sent` → `sticker-after-pc-sent` → `/say ok:true`。文字和后续表情都走 PC，没有再碰手机路径。
 - 阶段收尾验证：全量 `node --test` **664/664 通过**，`tsc --noEmit` 通过。引用与收藏表情（含翻页）的 PC 路径已实机跑通并接入 daemon；仍保留手机兜底的功能：读链接、无 PC 缓存的读图、收藏/保存表情、`wechat_plan` 非纯文本步骤。
+
+### v7.0 第五阶段 — PC 读链接（18:25 前后真机）
+
+- `PcMessage` 新增可选 `linkUrl`：`parseMessageContent` 对类型 49 的应用消息解析 `<url>`（XML 实体解码），`readChat` 把它一起带出；普通文本/引用消息不带。
+- 新 `src/pc/article-fetch.ts`：`fetchArticleText` 用 Node fetch 抓取文章 HTML，从 `og:title`/`<title>` 取标题、`id="js_content"` 区域抽正文，去 script/style/HTML 标签和 HTML 实体后返回《标题》+正文（截断 6000 字）。
+- `readLinkInner` 在进手机会话前先试 PC：按 `which` 从会话最近 120 条里找带 URL 的链接消息 → fetchArticleText → 成功直接返回 `{ok:true, via:"pc-article"}`，并落 `read-link-pc {ok:true, chars}` 事件。PC 查不到链接/抓取失败时记录 `read-link-pc`，继续原来的手机 `read_summary`/`read_article` 路径，不丢原有能力。
+- 真机测试（16:25，某测试群）：PC 库里读到 2 条带 URL 的链接消息，抓最新一条返回 `{ok:true, title:"…", chars:2397}`（输出中文显示是终端编码问题，数据正文正常）；手机路径尚未被调用。
+- 测试：`test/article-fetch.test.mjs`（HTML 抽取/HTTP 错误/截断）+ `test/pc-read.test.mjs` 新增链接 URL 解析，均通过。
