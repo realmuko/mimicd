@@ -269,4 +269,5 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - 新 `src/pc/article-fetch.ts`：`fetchArticleText` 用 Node fetch 抓取文章 HTML，从 `og:title`/`<title>` 取标题、`id="js_content"` 区域抽正文，去 script/style/HTML 标签和 HTML 实体后返回《标题》+正文（截断 6000 字）。
 - `readLinkInner` 在进手机会话前先试 PC：按 `which` 从会话最近 120 条里找带 URL 的链接消息 → fetchArticleText → 成功直接返回 `{ok:true, via:"pc-article"}`，并落 `read-link-pc {ok:true, chars}` 事件。PC 查不到链接/抓取失败时记录 `read-link-pc`，继续原来的手机 `read_summary`/`read_article` 路径，不丢原有能力。
 - 真机测试（16:25，某测试群）：PC 库里读到 2 条带 URL 的链接消息，抓最新一条返回 `{ok:true, title:"…", chars:2397}`（输出中文显示是终端编码问题，数据正文正常）；手机路径尚未被调用。
+- 部署 / 重启 daemon 后通过 HTTP `POST /observe/link` 真机验证：`ok=True via=pc-article chars=2397`，返回《…》+ 正文；新 run `r-20261217-162739-d508`。
 - 测试：`test/article-fetch.test.mjs`（HTML 抽取/HTTP 错误/截断）+ `test/pc-read.test.mjs` 新增链接 URL 解析，均通过。
