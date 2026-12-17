@@ -48,6 +48,7 @@ import { WindowsWechatUi } from "../src/pc/windows-ui.ts";
 import { PcDbSentVerifier, type PcSendBaseline } from "../src/pc/sent-verify.ts";
 import { PcWechatTextSender, readChatTitle, normalizeChatTitle } from "../src/act/pc-ui.ts";
 import { PcStickerSender } from "../src/act/pc-sticker.ts";
+import { PcStickerCollector } from "../src/act/pc-collect.ts";
 import { sendTextWithFallback, type PcSendAttempt, type PcTextSender } from "../src/act/pc-send.ts";
 import { createOcrChatSwitcher } from "../src/act/pc-switcher.ts";
 
@@ -408,11 +409,48 @@ async function visionAvailable(): Promise<boolean> {
   return labelerUp;
 }
 
+/** PC 优先的「添加到表情」：失败时调用方继续原手机收藏链路。 */
+async function tryCollectPcSticker(chat: string, funnyThreshold = 0.7): Promise<{ collected: boolean; reason?: string }> {
+  if (!pcSendRig || pcSendMode === "phone") return { collected: false, reason: "PC 发送 UI 未启用" };
+  if (stickers.size === 0) return { collected: false, reason: "表情库为空" };
+  if (!(await visionAvailable())) return { collected: false, reason: "本机视觉模型没起" };
+  try {
+    const collector = new PcStickerCollector({
+      ui: pcSendRig.winUi,
+      ocr: pcSendRig.titleOcr,
+      library: stickers,
+      labeler,
+      workDir: pcShotsDir,
+      switchChat: pcSendRig.switchChat,
+      log: (stage, detail) => eventLog.append("note", { stage, ...detail }, { src: "stickers" }),
+    });
+    const r = await collector.collect(chat, funnyThreshold);
+    eventLog.append("note", { stage: "collect-sticker-pc", chat, ok: r.collected, reason: r.reason ?? null, mood: r.mood ?? null, funny: r.funny ?? null }, { src: "stickers" });
+    return r;
+  } catch (err) {
+    const reason = String((err as Error)?.message ?? err).slice(0, 160);
+    eventLog.append("note", { stage: "collect-sticker-pc", chat, ok: false, reason }, { src: "stickers" });
+    return { collected: false, reason };
+  }
+}
+
 /** 空闲时的「收藏巡检」：没有白名单未读时，定时进最近聊过的白名单会话收一遍表情。 */
 let lastCollectPass = 0;
 const COLLECT_EVERY_MS = (fileConfig.autochat?.collectEveryMin ?? 10) * 60_000;
 
 async function collectPass(): Promise<void> {
+  // PC 先试；找不到/失败会继续下面原来的手机巡检。
+  if (pcSendRig && pcSendMode !== "phone") {
+    const wlPc = autoCfg.policy.whitelist ?? [];
+    const poolPc = (Object.values(world.snapshot().chats ?? {}) as Array<{ name: string; lastSeenAt: number }>)
+      .filter((c) => wlPc.length === 0 || wlPc.includes(c.name));
+    const chatPc = poolPc.sort((a, b) => (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0))[0]?.name ?? wlPc[0];
+    if (chatPc) {
+      const pcRes = await tryCollectPcSticker(chatPc, 0.7);
+      eventLog.append("note", { stage: "collect-pass-pc", chat: chatPc, collected: pcRes.collected, reason: pcRes.reason ?? null }, { src: "proactive" });
+      if (pcRes.collected) return;
+    }
+  }
   // 手机锁屏/在别的 App 上时不巡检：既收不到，也可能在锁屏上乱点
   const frame = await adb.screencap();
   const focus = await adb.focus();
@@ -461,13 +499,17 @@ const auto = new AutoChat({
   world,
   brain,
   pc,
-  collectSticker: async () => {
+  collectSticker: async (chat?: string) => {
     // 收藏要先过视觉打标（判断好不好玩）。本机没起 Ollama 时直接说清楚，
     // 不要真去长按气泡、更不要卡 60s 等模型超时 —— 那会把整轮 tick 拖死。
     if (!(await visionAvailable())) {
       const reason = visionWarned ? "" : "本机视觉模型没起（127.0.0.1:11434），表情先不自动收藏";
       visionWarned = true;
       return { ok: false, reason };
+    }
+    if (chat && pcSendRig && pcSendMode !== "phone") {
+      const pcRes = await tryCollectPcSticker(chat, 0.7);
+      if (pcRes.collected) return { ok: true };
     }
     const skill = registry.get("wechat.collect_sticker");
     if (!skill) return { ok: false, reason: "没有 collect_sticker 技能" };

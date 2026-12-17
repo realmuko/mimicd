@@ -303,7 +303,7 @@ export interface AutoChatDeps {
   /** 真正把一句话发出去（daemon 里接到 send_text 技能） */
   sendReply: (text: string, chat: string) => Promise<{ ok: boolean; reason?: string }>;
   /** 收藏对方发的贴纸（daemon 里接到 collect_sticker 技能） */
-  collectSticker?: () => Promise<{ ok: boolean; reason?: string }>;
+  collectSticker?: (chat?: string) => Promise<{ ok: boolean; reason?: string }>;
   eventLog?: EventLog;
   config?: Partial<AutoChatConfig>;
   /** 搜索兜底要打字（navigate.enterChat 用） */
@@ -2916,7 +2916,7 @@ export class AutoChat {
     this.#collectTimes = this.#collectTimes.filter((t) => now - t < 60 * 60 * 1000);
     if (this.#collectTimes.length >= perHour) return;
     try {
-      const result = await this.#d.collectSticker();
+      const result = await this.#d.collectSticker(chat);
       if (result.ok) {
         this.#collectTimes.push(now);
         this.#d.eventLog?.append("note", { stage: "collect-sticker", chat, ok: true }, { src: "stickers" });

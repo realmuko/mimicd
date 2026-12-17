@@ -283,4 +283,11 @@ PC 本地库 / DB  ───────►  待办/简报/主模型  ───�
 - 17:47 用全屏截图（`capture-full.ps1`）重看右键菜单，顶部第一项就是 **「添加到表情」**，下面才是 转发… / 多选 / 提醒 / 引用 / 删除。用户提示正确。
 - 因此自动收藏/保存表情仍有 PC 路线：右键收到的图片/表情气泡 → OCR 找「添加到表情」→ 点击即可。后续应继续用**全屏截图/允许点到窗口外的屏幕坐标**来定位菜单项，绝不能用窗口截图判断菜单项不存在。
 - 等待实现：`PcStickerCollector` + daemon `collectSticker`/`collectPass` 的 PC 优先接线。
+
+### PC 自动收藏接入（草稿完成，尚未上线/尚未成功新增收藏）
+
+- 新 `src/act/pc-collect.ts` (`PcStickerCollector`)：切到目标会话并回底 → 截 PC 窗口 → `findImageBubbles` 取左侧图片气泡（从最新往上最多 3 个）→ 表情库严格/宽松去重；已 `collectedAt` 的跳过 → 未知的用 `StickerLabeler` 打标并 `upsert` → `funny < threshold` 跳过 → 右键气泡 → 截菜单 → OCR 认「添加到表情」→ **点击前再截一张 + 重新 OCR**，要求菜单项仍在且中心相对第一次误差 x≤40 / y≤20，否则 ESC 关菜单、重新来 → 才点击 → 标 `collectedAt` 保存。
+- daemon 接线草稿：`#maybeCollect` 把当前 `chat` 传给 `collectSticker(chat)`；`collectSticker` 和空闲 `collectPass` 都先试 PC，返回未收藏则继续原手机 `skillsRunner.run(wechat.collect_sticker)` 兜底。
+- 防 OCR 延迟误点：菜单项点击前二次截图+OCR 复核；失败时 ESC 关菜单并重新观察。文字/引用/表情发送原有操作后验证（输入框 OCR / 引用条 / 本地库）保留。
+- 状态：代码通过 `tsc`；**未部署到笔记本 daemon**（避免未经验证的自动收藏上线）。第一次直接真机试跑返回 `{collected:false, reason:"最近的图片/表情都已收藏或不够好玩"}`，还没有出现新增收藏成功记录；下一步要排查候选过滤原因并做一次成功新增收藏的真机确认。
 - 测试：`test/article-fetch.test.mjs`（HTML 抽取/HTTP 错误/截断）+ `test/pc-read.test.mjs` 新增链接 URL 解析，均通过。
