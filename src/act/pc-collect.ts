@@ -100,6 +100,13 @@ export class PcStickerCollector {
         const feat = stickerFeatures(piece);
         const strict = this.#library.findByFeatures(feat.hist, feat.dhash);
         const loose = strict ?? this.#library.findByFeatures(feat.hist, feat.dhash, 0.95, 22);
+        this.#log("pc-collect.candidate", {
+          chat,
+          rect: bubble.rect,
+          strict: strict?.id ?? null,
+          loose: loose?.id ?? null,
+          alreadyCollected: Boolean(loose?.collectedAt),
+        });
         if (loose?.collectedAt) continue;
         const label = loose ? { mood: loose.mood, tags: loose.tags, funny: loose.funny } : await this.#labeler.label(piece);
         const entry = this.#library.upsert(
@@ -107,6 +114,7 @@ export class PcStickerCollector {
           strict ? { id: strict.id } : {},
         );
         this.#library.save();
+        this.#log("pc-collect.label", { chat, mood: entry.mood, funny: entry.funny, threshold: funnyThreshold });
         if (entry.funny < funnyThreshold) continue;
         const cx = Math.round(bubble.rect.x + bubble.rect.w / 2);
         const cy = Math.round(bubble.rect.y + bubble.rect.h / 2);
