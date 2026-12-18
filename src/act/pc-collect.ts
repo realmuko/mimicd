@@ -90,14 +90,29 @@ export class PcStickerCollector {
         try { await this.#ui.scroll(Math.round(w * 0.55), Math.round(h * 0.4), -15); await this.#sleep(350); } catch {}
       }
       if (!this.#ui.rightClick) return { collected: false, reason: "PC 驱动没有右键能力" };
-      shot = await this.#shot("chat");
-      const bmp = decode(shot.png);
       const area = { x: Math.round(w * 0.33), y: Math.round(h * 0.09), w: Math.round(w * 0.67), h: Math.round(h * 0.69) };
-      const bubbles = findImageBubbles(bmp, area, { minSize: 60 }).filter((b) => b.side === "left");
-      if (bubbles.length === 0) return { collected: false, reason: "PC 当前屏没有对方发的图片/表情" };
-      for (const bubble of bubbles.slice(-3).reverse()) {
+      const seen = new Set<string>();
+      let tried = 0;
+      // 当前屏没有合适的新表情时往上翻，最多看 4 屏（每屏上滚 12 格）。
+      for (let screen = 0; screen < 4; screen++) {
+        if (screen > 0) {
+          if (!this.#ui.scroll) break;
+          const sc = await this.#ui.scroll(Math.round(w * 0.55), Math.round(h * 0.4), 12);
+          this.#log("pc-collect.scroll", { chat, screen, ok: sc.ok });
+          if (!sc.ok) break;
+          await this.#sleep(500);
+        }
+        shot = await this.#shot(`chat-${screen}`);
+        const bmp = decode(shot.png);
+        const bubbles = findImageBubbles(bmp, area, { minSize: 60 }).filter((b) => b.side === "left");
+        this.#log("pc-collect.screen", { chat, screen, bubbles: bubbles.length });
+        if (bubbles.length === 0) continue;
+        for (const bubble of bubbles.slice(-3).reverse()) {
         const piece = crop(bmp, bubble.rect);
         const feat = stickerFeatures(piece);
+        if (seen.has(feat.dhash)) continue;
+        seen.add(feat.dhash);
+        tried++;
         const strict = this.#library.findByFeatures(feat.hist, feat.dhash);
         const loose = strict ?? this.#library.findByFeatures(feat.hist, feat.dhash, 0.95, 22);
         this.#log("pc-collect.candidate", {
@@ -158,10 +173,11 @@ export class PcStickerCollector {
         await this.#sleep(700);
         entry.collectedAt = this.#now();
         this.#library.save();
-        this.#log("pc-collect.sent", { chat, mood: entry.mood, funny: entry.funny, rect: bubble.rect, addAt: [Math.round(add.x + add.w / 2), Math.round(add.y + add.h / 2)] });
+        this.#log("pc-collect.sent", { chat, mood: entry.mood, funny: entry.funny, rect: bubble.rect, screen, addAt: [Math.round(add.x + add.w / 2), Math.round(add.y + add.h / 2)] });
         return { collected: true, mood: entry.mood, funny: entry.funny, slot: bubbles.length };
+        }
       }
-      return { collected: false, reason: "最近的图片/表情都已收藏或不够好玩" };
+      return { collected: false, reason: tried === 0 ? "PC 最近几屏没有对方发的图片/表情" : "PC 最近几屏的图片/表情都已收藏或不够好玩" };
     } catch (err) {
       return { collected: false, reason: String((err as Error)?.message ?? err).slice(0, 200) };
     }
