@@ -140,7 +140,8 @@ export class PcStickerCollector {
         let add: { x: number; y: number; w: number; h: number; text: string } | undefined;
         try {
           const mr = await this.#ocr.recognize(menu.png);
-          add = mr.lines.find((l) => /添加.{0,2}表情|添\s*加\s*到\s*表\s*情/.test(l.text));
+          // OCR 经常把最后那个「情」漏掉，只读到「添加到表」；按前缀匹配，别要求整词。
+          add = mr.lines.find((l) => /添加.{0,2}表|添\s*加\s*到\s*表|添加.{0,2}表情/.test(l.text));
           this.#log("pc-collect.menu", { chat, lines: mr.lines.map((l) => l.text).slice(0, 20) });
         } catch {}
         if (!add) {
@@ -154,7 +155,7 @@ export class PcStickerCollector {
         let add2: typeof add | undefined;
         try {
           const mr2 = await this.#ocr.recognize(confirm.png);
-          add2 = mr2.lines.find((l) => /添加.{0,2}表情|添\s*加\s*到\s*表\s*情/.test(l.text));
+          add2 = mr2.lines.find((l) => /添加.{0,2}表|添\s*加\s*到\s*表|添加.{0,2}表情/.test(l.text));
         } catch {}
         const c1x = add.x + add.w / 2, c1y = add.y + add.h / 2;
         const c2x = add2?.x !== undefined ? add2.x + add2.w / 2 : NaN;
